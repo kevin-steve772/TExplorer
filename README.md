@@ -35,6 +35,9 @@ Linux 下基于 ncursesw，macOS 下使用系统 curses，Windows 下基于 PDCu
 4. 主体：左侧导航窗格，右侧文件列表
 5. 底部：左侧任务中心按钮，右侧状态栏（快捷键可在 `F1` 或设置面板的“帮助”中查看）
 
+## 宣传片
+[![video](image/video.png)](https://www.bilibili.com/video/BV1ByWJ67E1z)
+
 ## 截图
 
 主界面
