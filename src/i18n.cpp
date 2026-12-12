@@ -354,10 +354,10 @@ const Entry kEntries[] = {
 
     {Key::About, {"About", "关于", "關於", "关于（谁写的？）"}},
     {Key::AboutLine1, {
-        "TExplorer - terminal file manager",
-        "TExplorer - 终端文件管理器",
-        "TExplorer - 終端檔案管理器",
-        "TExplorer - 终端文件管理器（不是资源管理器）",
+        "TExplorer v1.2.0 - terminal file manager",
+        "TExplorer v1.2.0 - 终端文件管理器",
+        "TExplorer v1.2.0 - 終端檔案管理器",
+        "TExplorer v1.2.0 - 终端文件管理器（不是资源管理器）",
     }},
     {Key::AboutLine2, {
         "by kevin-steve772",
