@@ -49,7 +49,80 @@ static fs::path configFilePath() {
     return plat::executableDir() / "config.json";
 }
 
-static bool readConfigLanguage(const fs::path& path, i18n::Lang& lang) {
+enum class Theme { Dark, Light, Classic };
+
+struct AppSettings {
+    i18n::Lang lang = i18n::Lang::SimplifiedChinese;
+    Theme theme = Theme::Dark;
+    bool highContrast = false;
+    bool hasLanguage = false;
+};
+
+static bool configStringValue(const std::string& text, const std::string& key,
+                              std::string& out) {
+    std::string needle = "\"" + key + "\"";
+    std::size_t pos = text.find(needle);
+    if (pos == std::string::npos)
+        return false;
+    std::size_t colon = text.find(':', pos + needle.size());
+    if (colon == std::string::npos)
+        return false;
+    std::size_t q1 = text.find('"', colon + 1);
+    if (q1 == std::string::npos)
+        return false;
+    std::size_t q2 = text.find('"', q1 + 1);
+    if (q2 == std::string::npos)
+        return false;
+    out = text.substr(q1 + 1, q2 - q1 - 1);
+    return true;
+}
+
+static bool configBoolValue(const std::string& text, const std::string& key,
+                            bool& out) {
+    std::string needle = "\"" + key + "\"";
+    std::size_t pos = text.find(needle);
+    if (pos == std::string::npos)
+        return false;
+    std::size_t colon = text.find(':', pos + needle.size());
+    if (colon == std::string::npos)
+        return false;
+    std::size_t t = text.find("true", colon + 1);
+    std::size_t f = text.find("false", colon + 1);
+    if (t == std::string::npos && f == std::string::npos)
+        return false;
+    if (t != std::string::npos && (f == std::string::npos || t < f)) {
+        out = true;
+        return true;
+    }
+    out = false;
+    return true;
+}
+
+static bool parseThemeCode(const std::string& value, Theme& out) {
+    if (value == "dark")
+        out = Theme::Dark;
+    else if (value == "light")
+        out = Theme::Light;
+    else if (value == "classic")
+        out = Theme::Classic;
+    else
+        return false;
+    return true;
+}
+
+static const char* themeCode(Theme theme) {
+    switch (theme) {
+    case Theme::Light:
+        return "light";
+    case Theme::Classic:
+        return "classic";
+    case Theme::Dark:
+    default:
+        return "dark";
+    }
+}
+
+static bool readConfig(const fs::path& path, AppSettings& out) {
     std::error_code ec;
     if (!fs::is_regular_file(path, ec) || ec)
         return false;
@@ -63,30 +136,41 @@ static bool readConfigLanguage(const fs::path& path, i18n::Lang& lang) {
     } catch (const std::exception&) {
         return false;
     }
-    std::size_t pos = 0;
-    while ((pos = text.find("\"language\"", pos)) != std::string::npos) {
-        std::size_t colon = text.find(':', pos + 10);
-        if (colon == std::string::npos)
-            return false;
-        std::size_t q1 = text.find('"', colon + 1);
-        if (q1 == std::string::npos)
-            return false;
-        std::size_t q2 = text.find('"', q1 + 1);
-        if (q2 == std::string::npos)
-            return false;
-        if (i18n::parseLanguage(text.substr(q1 + 1, q2 - q1 - 1), lang))
-            return true;
-        pos = q2 + 1;
+
+    bool any = false;
+    std::string value;
+    if (configStringValue(text, "language", value)) {
+        i18n::Lang lang;
+        if (i18n::parseLanguage(value, lang)) {
+            out.lang = lang;
+            out.hasLanguage = true;
+            any = true;
+        }
     }
-    return false;
+    if (configStringValue(text, "theme", value)) {
+        Theme theme;
+        if (parseThemeCode(value, theme)) {
+            out.theme = theme;
+            any = true;
+        }
+    }
+    bool highContrast = false;
+    if (configBoolValue(text, "highContrast", highContrast)) {
+        out.highContrast = highContrast;
+        any = true;
+    }
+    return any;
 }
 
-static bool writeConfigLanguage(const fs::path& path, i18n::Lang lang) {
+static bool writeConfig(const fs::path& path, i18n::Lang lang, Theme theme,
+                        bool highContrast) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out)
         return false;
     out << "{\n  \"language\": \"" << i18n::languageCode(lang)
-        << "\"\n}\n";
+        << "\",\n  \"theme\": \"" << themeCode(theme)
+        << "\",\n  \"highContrast\": "
+        << (highContrast ? "true" : "false") << "\n}\n";
     out.close();
     return !out.fail();
 }
@@ -782,9 +866,16 @@ struct DirLoadResult {
     std::string errorText;
     bool notDirectory = false;
     bool fallback = false;
+    bool permissionDenied = false;
+    fs::path deniedPath;
     bool freeOk = false;
     uintmax_t freeBytes = 0;
 };
+
+static bool isPermissionError(const std::error_code& ec) {
+    return ec == std::errc::permission_denied ||
+           ec == std::errc::operation_not_permitted;
+}
 
 static DirLoadResult loadDirectory(const fs::path& path, bool showHidden,
                                    bool fallback) {
@@ -793,6 +884,10 @@ static DirLoadResult loadDirectory(const fs::path& path, bool showHidden,
     try {
         std::error_code ec;
         if (!fs::is_directory(path, ec)) {
+            if (isPermissionError(ec)) {
+                result.permissionDenied = true;
+                result.deniedPath = path;
+            }
             if (fallback) {
                 std::error_code ce;
                 fs::path cwd = fs::current_path(ce);
@@ -813,8 +908,7 @@ static DirLoadResult loadDirectory(const fs::path& path, bool showHidden,
             }
         }
 
-        fs::directory_iterator it(
-            result.path, fs::directory_options::skip_permission_denied, ec);
+        fs::directory_iterator it(result.path, ec);
         fs::directory_iterator end;
         while (!ec && it != end) {
             fs::path p = it->path();
@@ -836,8 +930,13 @@ static DirLoadResult loadDirectory(const fs::path& path, bool showHidden,
             }
             it.increment(ec);
         }
-        if (ec)
+        if (ec) {
             result.error = ec;
+            if (isPermissionError(ec)) {
+                result.permissionDenied = true;
+                result.deniedPath = result.path;
+            }
+        }
 
         std::error_code se;
         fs::space_info sp = fs::space(result.path, se);
@@ -932,7 +1031,10 @@ private:
 
 class App {
 public:
-    explicit App(fs::path start) : startPath(std::move(start)) {}
+    explicit App(fs::path start, Theme theme = Theme::Dark,
+                 bool highContrast = false)
+        : startPath(std::move(start)), theme(theme),
+          highContrast(highContrast) {}
 
     void run();
 
@@ -961,9 +1063,8 @@ private:
         CMD_SORT_DATE,
         CMD_SORT_TYPE,
         CMD_SORT_SIZE,
-        CMD_LANGUAGE,
+        CMD_SETTINGS,
         CMD_TASKS,
-        CMD_HELP,
         CMD_QUIT
     };
 
@@ -1006,6 +1107,8 @@ private:
     };
 
     fs::path startPath;
+    Theme theme = Theme::Dark;
+    bool highContrast = false;
     fs::path current;
     fs::path trashFiles;
     fs::path trashInfo;
@@ -1149,7 +1252,13 @@ private:
     void renameCurrent();
     void showProperties();
     void showHelp();
-    void chooseLanguage();
+    void showAbout();
+    void applyTheme();
+    void showSettings();
+    bool saveSettings();
+    std::string themeLabel() const;
+    int popupChoice(const std::vector<std::string>& options, int current,
+                    int px, int py);
     void showTaskCenter();
     bool pollTasks();
     std::string taskLine(const TaskInfo& task) const;
@@ -1170,9 +1279,155 @@ private:
                    const std::vector<std::string>& buttons, int defaultIdx);
     bool confirmDialog(const std::string& title, const std::string& message);
     void infoDialog(const std::string& title, const std::vector<std::string>& lines);
+    void permissionDeniedDialog(const fs::path& p);
     bool inputDialog(const std::string& title, const std::string& label, std::string& value);
     Cmd popupMenu(const std::vector<MenuItem>& items, int px, int py);
 };
+
+std::string App::themeLabel() const {
+    switch (theme) {
+    case Theme::Light:
+        return i18n::tr(i18n::Key::ThemeLight);
+    case Theme::Classic:
+        return i18n::tr(i18n::Key::ThemeClassic);
+    case Theme::Dark:
+    default:
+        return i18n::tr(i18n::Key::ThemeDark);
+    }
+}
+
+bool App::saveSettings() {
+    if (writeConfig(configFilePath(), i18n::language(), theme, highContrast))
+        return true;
+    setStatus(i18n::tr(i18n::Key::ConfigSaveFailed));
+    return false;
+}
+
+void App::applyTheme() {
+    if (!has_colors()) {
+        attrSel = A_REVERSE;
+        attrChrome = A_REVERSE;
+        attrHover = A_BOLD;
+        attrSelHover = A_REVERSE | A_BOLD;
+        attrTask = A_BOLD;
+        if (highContrast) {
+            attrSel |= A_BOLD;
+            attrChrome |= A_BOLD;
+        }
+        return;
+    }
+
+    bool rich = COLORS >= 256;
+
+    if (theme == Theme::Classic) {
+        if (highContrast)
+            assume_default_colors(rich ? 231 : COLOR_WHITE,
+                                  rich ? 16 : COLOR_BLACK);
+        else
+            assume_default_colors(COLOR_WHITE, COLOR_BLACK);
+        init_pair(1, COLOR_BLACK, COLOR_CYAN);
+        attrSel = COLOR_PAIR(1);
+        attrChrome = A_REVERSE;
+        attrHover = A_BOLD;
+        attrSelHover = A_REVERSE | A_BOLD;
+        attrTask = A_BOLD;
+        if (highContrast) {
+            attrSel |= A_BOLD;
+            attrChrome |= A_BOLD;
+            attrHover = COLOR_PAIR(1) | A_BOLD;
+            attrTask = COLOR_PAIR(1) | A_BOLD;
+        }
+        return;
+    }
+
+    bool reverseSelection = false;
+    if (theme == Theme::Light) {
+        assume_default_colors(COLOR_BLACK, rich ? 231 : COLOR_WHITE);
+        if (highContrast) {
+            if (rich) {
+                init_pair(1, 231, 16);
+                init_pair(2, 16, 231);
+                init_pair(3, 16, 226);
+                init_pair(4, 231, 21);
+                init_pair(5, 231, 21);
+            } else {
+                init_pair(1, COLOR_WHITE, COLOR_BLACK);
+                init_pair(2, COLOR_BLACK, COLOR_WHITE);
+                init_pair(3, COLOR_BLACK, COLOR_YELLOW);
+                init_pair(4, COLOR_WHITE, COLOR_BLUE);
+                init_pair(5, COLOR_WHITE, COLOR_BLUE);
+            }
+        } else if (rich) {
+            init_pair(1, 16, 231);
+            init_pair(2, 236, 231);
+            init_pair(3, 24, 231);
+            init_pair(4, 16, 231);
+            init_pair(5, 24, 231);
+            reverseSelection = true;
+        } else {
+            init_pair(1, COLOR_BLACK, COLOR_WHITE);
+            init_pair(2, COLOR_BLACK, COLOR_WHITE);
+            init_pair(3, COLOR_BLUE, COLOR_WHITE);
+            init_pair(4, COLOR_BLACK, COLOR_WHITE);
+            init_pair(5, COLOR_BLUE, COLOR_WHITE);
+            reverseSelection = true;
+        }
+    } else {
+        if (highContrast)
+            assume_default_colors(rich ? 231 : COLOR_WHITE,
+                                  rich ? 16 : COLOR_BLACK);
+        else
+            assume_default_colors(rich ? 252 : COLOR_WHITE,
+                                  rich ? 236 : COLOR_BLACK);
+        if (highContrast) {
+            if (rich) {
+                init_pair(1, 16, 226);
+                init_pair(2, 231, 16);
+                init_pair(3, 16, 51);
+                init_pair(4, 16, 231);
+                init_pair(5, 16, 51);
+            } else {
+                init_pair(1, COLOR_BLACK, COLOR_YELLOW);
+                init_pair(2, COLOR_WHITE, COLOR_BLACK);
+                init_pair(3, COLOR_BLACK, COLOR_CYAN);
+                init_pair(4, COLOR_BLACK, COLOR_WHITE);
+                init_pair(5, COLOR_BLACK, COLOR_CYAN);
+            }
+        } else if (rich) {
+            init_pair(1, 255, 239);
+            init_pair(2, 252, 236);
+            init_pair(3, 255, 237);
+            init_pair(4, 255, 240);
+            init_pair(5, 117, 236);
+        } else {
+            init_pair(1, COLOR_WHITE, COLOR_BLACK);
+            init_pair(2, COLOR_WHITE, COLOR_BLACK);
+            init_pair(3, COLOR_WHITE, COLOR_BLACK);
+            init_pair(4, COLOR_WHITE, COLOR_BLUE);
+            init_pair(5, COLOR_CYAN, COLOR_BLACK);
+            reverseSelection = true;
+        }
+    }
+
+    attrSel = COLOR_PAIR(1);
+    attrChrome = COLOR_PAIR(2);
+    attrHover = COLOR_PAIR(3);
+    attrSelHover = COLOR_PAIR(4);
+    attrTask = COLOR_PAIR(5) | A_BOLD;
+
+    if (reverseSelection) {
+        attrSel |= A_REVERSE | A_BOLD;
+        attrSelHover |= A_REVERSE | A_BOLD;
+        attrHover = A_REVERSE | A_BOLD;
+    }
+    if (highContrast) {
+        attrSel |= A_BOLD;
+        attrChrome |= A_BOLD;
+        attrHover |= A_BOLD;
+        attrSelHover |= A_BOLD;
+        attrTask |= A_BOLD;
+    }
+}
 
 void App::run() {
     initscr();
@@ -1186,32 +1441,8 @@ void App::run() {
     if (has_colors()) {
         start_color();
         use_default_colors();
-        if (COLORS >= 256) {
-            init_pair(1, 255, 239);
-            init_pair(2, 252, 236);
-            init_pair(3, 255, 237);
-            init_pair(4, 255, 240);
-            init_pair(5, 117, 236);
-            attrSel = COLOR_PAIR(1);
-            attrChrome = COLOR_PAIR(2);
-            attrHover = COLOR_PAIR(3);
-            attrSelHover = COLOR_PAIR(4);
-            attrTask = COLOR_PAIR(5) | A_BOLD;
-        } else {
-            init_pair(1, COLOR_WHITE, COLOR_BLACK);
-            init_pair(2, COLOR_WHITE, COLOR_BLACK);
-            attrSel = COLOR_PAIR(1);
-            attrChrome = COLOR_PAIR(2);
-            attrHover = A_BOLD;
-            attrSelHover = A_REVERSE | A_BOLD;
-            attrTask = A_BOLD;
-        }
-    } else {
-        attrSel = A_REVERSE;
-        attrChrome = A_REVERSE;
-        attrHover = A_BOLD;
-        attrSelHover = A_REVERSE | A_BOLD;
     }
+    applyTheme();
     mousemask(ALL_MOUSE_EVENTS | REPORT_MOUSE_POSITION, nullptr);
     mouseinterval(0);
     enableMouseMotion();
@@ -2020,6 +2251,9 @@ bool App::pollDirectory() {
     dirLoading = false;
     bool restoreOnFailure = dirRestoreOnFailure;
     dirRestoreOnFailure = false;
+    bool warnPermission = result.permissionDenied;
+    fs::path deniedPath =
+        result.deniedPath.empty() ? result.path : result.deniedPath;
 
     if (result.fallback) {
         current = result.path;
@@ -2058,6 +2292,24 @@ bool App::pollDirectory() {
         statusMessage = i18n::tf(
             i18n::Key::CannotOpen,
             sanitize(plat::pathToUtf8(result.path)).c_str());
+        if (warnPermission)
+            permissionDeniedDialog(deniedPath);
+        return true;
+    }
+
+    if (restoreOnFailure && warnPermission) {
+        current = dirPrevPath;
+        history = dirPrevHistory;
+        histPos = dirPrevHistPos;
+        cursor = dirPrevCursor;
+        scroll = dirPrevScroll;
+        anchor = dirPrevAnchor;
+        selected = dirPrevSelected;
+        pendingSelectName.clear();
+        statusMessage = i18n::tf(
+            i18n::Key::CannotOpen,
+            sanitize(plat::pathToUtf8(result.path)).c_str());
+        permissionDeniedDialog(deniedPath);
         return true;
     }
 
@@ -2134,6 +2386,8 @@ bool App::pollDirectory() {
     }
 
     ensureVisible();
+    if (warnPermission)
+        permissionDeniedDialog(deniedPath);
     return true;
 }
 
@@ -2787,6 +3041,16 @@ void App::showProperties() {
     infoDialog(i18n::tr(i18n::Key::Properties), lines);
 }
 
+void App::showAbout() {
+    infoDialog(i18n::tr(i18n::Key::About), {
+        i18n::tr(i18n::Key::AboutLine1),
+        i18n::tr(i18n::Key::AboutLine2),
+        i18n::tr(i18n::Key::AboutLine3),
+        i18n::tr(i18n::Key::AboutLine4),
+    });
+    draw();
+}
+
 void App::showHelp() {
     infoDialog(i18n::tr(i18n::Key::Help), {
         i18n::tr(i18n::Key::HelpLine1),
@@ -2804,29 +3068,345 @@ void App::showHelp() {
         i18n::tr(i18n::Key::HelpLine13),
         i18n::tr(i18n::Key::HelpLine14),
     });
+    draw();
 }
 
-void App::chooseLanguage() {
-    std::vector<std::string> buttons;
-    static const char* shortNames[] = {"EN", "ZH", "TW", "MEME"};
-    bool narrow = COLS < 60;
-    for (int i = 0; i < 4; ++i) {
-        buttons.push_back(narrow ? shortNames[i]
-                                 : i18n::languageName(static_cast<i18n::Lang>(i)));
+int App::popupChoice(const std::vector<std::string>& options, int current,
+                     int px, int py) {
+    if (COLS < 12 || LINES < 6 || options.empty())
+        return -1;
+
+    int maxCols = 10;
+    for (const auto& option : options)
+        maxCols = std::max(maxCols, utf8Cols(option) + 2);
+    int w = std::min(COLS - 2, maxCols + 6);
+    int total = (int)options.size();
+    int h = std::min(total + 2, LINES - 2);
+    int n = h - 2;
+    int x = std::clamp(px, 0, std::max(0, COLS - w));
+    int y = std::clamp(py, 0, std::max(0, LINES - h));
+
+    WINDOW* win = newwin(h, w, y, x);
+    if (!win)
+        return -1;
+    keypad(win, TRUE);
+
+    int focus = std::clamp(current, 0, total - 1);
+    int top = 0;
+    auto clampView = [&]() {
+        if (focus < top)
+            top = focus;
+        if (focus >= top + n)
+            top = focus - n + 1;
+        top = std::clamp(top, 0, std::max(0, total - n));
+    };
+    clampView();
+
+    int ret = -1;
+    bool close = false;
+    int mouseY = -1, mouseX = -1;
+    bool mouseValid = false;
+
+    while (ret < 0 && !close) {
+        werase(win);
+        box(win, 0, 0);
+        int hoverAi = -1;
+        if (mouseValid && mouseY >= 1 && mouseY <= n && mouseX >= 1 &&
+            mouseX < w - 1) {
+            int idx = top + (mouseY - 1);
+            if (idx >= 0 && idx < total)
+                hoverAi = idx;
+        }
+        for (int i = 0; i < n; ++i) {
+            int ai = top + i;
+            if (ai >= total)
+                break;
+            chtype attr = 0;
+            if (ai == focus)
+                attr = (hoverAi == ai ? attrSelHover : attrSel) | A_BOLD;
+            else if (hoverAi == ai)
+                attr = attrHover | A_BOLD;
+            if (hoverAi == ai || ai == focus)
+                wput(win, 1 + i, 1, w - 2, "", attr);
+            std::string text = (ai == current ? "✓ " : "  ") + options[ai];
+            wput(win, 1 + i, 1, w - 2, text, attr);
+        }
+        if (top > 0)
+            mvwaddch(win, 1, w - 2, ACS_UARROW);
+        if (top + n < total)
+            mvwaddch(win, h - 2, w - 2, ACS_DARROW);
+        wrefresh(win);
+
+        wint_t wc = 0;
+        int r = wget_wch(win, &wc);
+        if (r == ERR)
+            break;
+        if (r == KEY_CODE_YES) {
+            if (wc == KEY_MOUSE) {
+                MEVENT ev;
+                if (getmouse(&ev) == OK) {
+                    if (ev.bstate & REPORT_MOUSE_POSITION) {
+                        mouseValid = true;
+                        mouseY = ev.y - y;
+                        mouseX = ev.x - x;
+                    } else if (ev.bstate &
+                               (BUTTON1_PRESSED | BUTTON1_CLICKED |
+                                BUTTON1_DOUBLE_CLICKED)) {
+                        int ly = ev.y - y;
+                        int lx = ev.x - x;
+                        if (ly >= 1 && ly <= n && lx >= 1 && lx < w - 1) {
+                            int idx = top + (ly - 1);
+                            if (idx >= 0 && idx < total)
+                                ret = idx;
+                            else
+                                close = true;
+                        } else {
+                            close = true;
+                        }
+                    }
+                }
+            } else if (wc == KEY_UP || wc == KEY_DOWN) {
+                int dir = (wc == KEY_UP) ? -1 : 1;
+                focus = (focus + dir + total) % total;
+                clampView();
+            } else if (wc == KEY_HOME) {
+                focus = 0;
+                top = 0;
+            } else if (wc == KEY_END) {
+                focus = total - 1;
+                top = std::max(0, total - n);
+            } else if (wc == KEY_ENTER) {
+                ret = focus;
+            } else if (wc == KEY_RESIZE) {
+                close = true;
+            }
+        } else {
+            if (wc == 27) {
+                close = true;
+            } else if (wc == '\n' || wc == '\r') {
+                ret = focus;
+            }
+        }
     }
-    int currentLang = static_cast<int>(i18n::language());
-    int choice = showDialog(i18n::tr(i18n::Key::SelectLanguage),
-                            {i18n::tr(i18n::Key::SelectLanguageHint)},
-                            buttons, currentLang);
-    if (choice < 0 || choice == currentLang)
+
+    delwin(win);
+    return ret;
+}
+
+void App::showSettings() {
+    draw();
+    if (COLS < 50 || LINES < 16) {
+        infoDialog(i18n::tr(i18n::Key::Settings),
+                   {i18n::tr(i18n::Key::TerminalTooSmall)});
         return;
-    i18n::setLanguage(static_cast<i18n::Lang>(choice));
-    rebuildQuickItems();
-    refresh();
-    if (writeConfigLanguage(configFilePath(), i18n::language()))
-        setStatus(i18n::tr(i18n::Key::LanguageChanged));
-    else
-        setStatus(i18n::tr(i18n::Key::ConfigSaveFailed));
+    }
+
+    int w = std::min(COLS - 4, 72);
+    int h = 16;
+    int y = (LINES - h) / 2;
+    int x = (COLS - w) / 2;
+    int rowY[5] = {2, 4, 6, 8, 10};
+    int valX = 2 + std::min(34, w / 2);
+    int valW = w - valX - 3;
+    int hintY = 12;
+    int closeY = 14;
+    int closeW = dlgButtonW(i18n::tr(i18n::Key::Close));
+    int closeX = (w - closeW) / 2;
+
+    WINDOW* win = newwin(h, w, y, x);
+    if (!win)
+        return;
+    keypad(win, TRUE);
+
+    int focus = 0;
+    bool close = false;
+    int mouseY = -1, mouseX = -1;
+    bool mouseValid = false;
+
+    auto applyLanguage = [&](i18n::Lang lang) {
+        if (lang == i18n::language())
+            return;
+        i18n::setLanguage(lang);
+        rebuildQuickItems();
+        refresh();
+        if (saveSettings())
+            setStatus(i18n::tr(i18n::Key::LanguageChanged));
+        draw();
+    };
+
+    auto toggleHighContrast = [&]() {
+        highContrast = !highContrast;
+        applyTheme();
+        saveSettings();
+        draw();
+    };
+
+    auto openChoice = [&](int row) {
+        std::vector<std::string> options;
+        int current = 0;
+        if (row == 0) {
+            for (int i = 0; i < 4; ++i)
+                options.push_back(i18n::languageName(static_cast<i18n::Lang>(i)));
+            current = static_cast<int>(i18n::language());
+        } else {
+            options = {i18n::tr(i18n::Key::ThemeDark),
+                       i18n::tr(i18n::Key::ThemeLight),
+                       i18n::tr(i18n::Key::ThemeClassic)};
+            current = static_cast<int>(theme);
+        }
+        int choice = popupChoice(options, current, x + valX,
+                                 y + rowY[row] + 1);
+        if (choice < 0)
+            return;
+        if (row == 0) {
+            if (choice != (int)i18n::language())
+                applyLanguage(static_cast<i18n::Lang>(choice));
+        } else {
+            Theme selected = static_cast<Theme>(choice);
+            if (selected != theme) {
+                theme = selected;
+                applyTheme();
+                saveSettings();
+                draw();
+            }
+        }
+    };
+
+    while (!close) {
+        werase(win);
+        box(win, 0, 0);
+        wattron(win, A_BOLD);
+        mvwaddstr(win, 0, 2,
+                  (" " + i18n::tr(i18n::Key::Settings) + " ").c_str());
+        wattroff(win, A_BOLD);
+
+        int hoverRow = -1;
+        if (mouseValid) {
+            for (int i = 0; i < 5; ++i) {
+                if (mouseY == rowY[i] && mouseX >= 2 && mouseX < w - 2) {
+                    hoverRow = i;
+                    break;
+                }
+            }
+        }
+
+        std::string labels[5] = {
+            i18n::tr(i18n::Key::Language),
+            i18n::tr(i18n::Key::Theme),
+            i18n::tr(i18n::Key::HighContrast),
+            i18n::tr(i18n::Key::Help),
+            i18n::tr(i18n::Key::About),
+        };
+        std::string values[5] = {
+            std::string(i18n::languageName(i18n::language())) + " ▼",
+            themeLabel() + " ▼",
+            i18n::tr(highContrast ? i18n::Key::On : i18n::Key::Off),
+            i18n::tr(i18n::Key::Open),
+            i18n::tr(i18n::Key::Open),
+        };
+
+        for (int i = 0; i < 5; ++i) {
+            bool focused = focus == i;
+            chtype attr = focused
+                              ? (hoverRow == i ? attrSelHover : attrSel) | A_BOLD
+                              : (hoverRow == i ? attrHover | A_BOLD : 0);
+            if (focused || hoverRow == i)
+                wput(win, rowY[i], 2, w - 4, "", attr);
+            wput(win, rowY[i], 2, std::max(1, valX - 3), labels[i],
+                 attr | A_BOLD);
+            std::string value = "[" + values[i] + "]";
+            wput(win, rowY[i], valX, valW, value, attr);
+        }
+
+        wput(win, hintY, 2, w - 4, i18n::tr(i18n::Key::SettingsHint), A_DIM);
+        bool hoverClose = mouseValid && mouseY == closeY &&
+                          mouseX >= closeX && mouseX < closeX + closeW;
+        drawDlgButton(win, closeY, closeX, i18n::tr(i18n::Key::Close),
+                      focus == 5, hoverClose, attrHover, attrSelHover);
+        wrefresh(win);
+
+        wint_t wc = 0;
+        int r = wget_wch(win, &wc);
+        if (r == ERR)
+            break;
+        if (r == KEY_CODE_YES) {
+            if (wc == KEY_MOUSE) {
+                MEVENT ev;
+                if (getmouse(&ev) == OK) {
+                    if (ev.bstate & REPORT_MOUSE_POSITION) {
+                        mouseValid = true;
+                        mouseY = ev.y - y;
+                        mouseX = ev.x - x;
+                    } else if (ev.bstate &
+                               (BUTTON1_PRESSED | BUTTON1_CLICKED |
+                                BUTTON1_DOUBLE_CLICKED)) {
+                        int ly = ev.y - y;
+                        int lx = ev.x - x;
+                        if (ly == closeY && lx >= closeX &&
+                            lx < closeX + closeW) {
+                            close = true;
+                        } else if (lx >= 2 && lx < w - 2) {
+                            for (int i = 0; i < 5; ++i) {
+                                if (ly == rowY[i]) {
+                                    focus = i;
+                                    if (i < 2)
+                                        openChoice(i);
+                                    else if (i == 2)
+                                        toggleHighContrast();
+                                    else if (i == 3)
+                                        showHelp();
+                                    else
+                                        showAbout();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (wc == KEY_UP) {
+                focus = (focus + 5) % 6;
+            } else if (wc == KEY_DOWN) {
+                focus = (focus + 1) % 6;
+            } else if (wc == KEY_HOME) {
+                focus = 0;
+            } else if (wc == KEY_END) {
+                focus = 5;
+            } else if (wc == KEY_ENTER) {
+                if (focus < 2)
+                    openChoice(focus);
+                else if (focus == 2)
+                    toggleHighContrast();
+                else if (focus == 3)
+                    showHelp();
+                else if (focus == 4)
+                    showAbout();
+                else
+                    close = true;
+            } else if (wc == KEY_RESIZE) {
+                close = true;
+            }
+        } else {
+            if (wc == 27) {
+                close = true;
+            } else if (wc == '\n' || wc == '\r') {
+                if (focus < 2)
+                    openChoice(focus);
+                else if (focus == 2)
+                    toggleHighContrast();
+                else if (focus == 3)
+                    showHelp();
+                else if (focus == 4)
+                    showAbout();
+                else
+                    close = true;
+            } else if (wc == ' ' && focus == 2) {
+                toggleHighContrast();
+            }
+        }
+    }
+
+    delwin(win);
+    draw();
 }
 
 std::string App::taskLine(const TaskInfo& task) const {
@@ -3322,14 +3902,11 @@ void App::executeCmd(Cmd cmd) {
     case CMD_SORT_SIZE:
         applySort(SortKey::Size);
         break;
-    case CMD_LANGUAGE:
-        chooseLanguage();
+    case CMD_SETTINGS:
+        showSettings();
         break;
     case CMD_TASKS:
         showTaskCenter();
-        break;
-    case CMD_HELP:
-        showHelp();
         break;
     case CMD_QUIT:
         shouldQuit = true;
@@ -3402,9 +3979,8 @@ void App::showActionMenu(int px, int py) {
     add(CMD_SORT_TYPE, sortLabel(i18n::Key::SortByType, SortKey::Type), true);
     add(CMD_SORT_SIZE, sortLabel(i18n::Key::SortBySize, SortKey::Size), true);
     add(CMD_NONE, "", false, true);
-    add(CMD_LANGUAGE, i18n::tr(i18n::Key::Language), true);
+    add(CMD_SETTINGS, i18n::tr(i18n::Key::Settings), true);
     add(CMD_TASKS, i18n::tr(i18n::Key::TaskCenter), true);
-    add(CMD_HELP, i18n::tr(i18n::Key::Help), true);
     add(CMD_QUIT, i18n::tr(i18n::Key::Quit), true);
     if (px < 0)
         px = listX + 2;
@@ -3689,6 +4265,14 @@ bool App::confirmDialog(const std::string& title, const std::string& message) {
 
 void App::infoDialog(const std::string& title, const std::vector<std::string>& lines) {
     showDialog(title, lines, {i18n::tr(i18n::Key::Ok)}, 0);
+}
+
+void App::permissionDeniedDialog(const fs::path& p) {
+    std::string path = plat::pathToUtf8(p);
+    infoDialog(i18n::tr(i18n::Key::PermissionDeniedTitle),
+               {i18n::tf(i18n::Key::PermissionDeniedMessage,
+                         sanitize(path).c_str()),
+                i18n::tr(i18n::Key::SudoHint)});
 }
 
 bool App::inputDialog(const std::string& title, const std::string& label, std::string& value) {
@@ -4033,11 +4617,12 @@ int main(int argc, char** argv) {
     plat::initConsole();
     std::vector<std::string> args = plat::commandLineArgs(argc, argv);
     fs::path configPath = configFilePath();
+    AppSettings settings;
+    readConfig(configPath, settings);
     i18n::Lang lang;
     if (!i18n::detectLanguageOverride(lang)) {
-        i18n::Lang configLang;
-        if (readConfigLanguage(configPath, configLang))
-            lang = configLang;
+        if (settings.hasLanguage)
+            lang = settings.lang;
         else
             lang = i18n::detectLanguage();
     }
@@ -4090,10 +4675,11 @@ int main(int argc, char** argv) {
 
     std::error_code configEc;
     if (!fs::exists(configPath, configEc) && !configEc)
-        writeConfigLanguage(configPath, i18n::language());
+        writeConfig(configPath, i18n::language(), settings.theme,
+                    settings.highContrast);
 
     try {
-        App app(start);
+        App app(start, settings.theme, settings.highContrast);
         app.run();
     } catch (const std::exception& e) {
         endwin();

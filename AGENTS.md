@@ -91,8 +91,10 @@ where.exe ninja
 - 操作：`navigate()`、`openCurrent()`、`copySel()`、`paste()`、`deleteSelection()`、
   `moveToTrash()`、`restoreSelection()` 等。
 - 对话框：`showDialog()`、`inputDialog()`、`popupMenu()`，各自是独立窗口和事件循环。
-- 多语言：`chooseLanguage()` 切换语言并写入 `config.json`，`rebuildQuickItems()`
-  重建侧边栏；文本统一通过 `i18n::tr()` / `i18n::tf()` 获取。
+- 设置：`showSettings()` 提供语言 / 主题下拉框、高对比度开关以及帮助 / 关于入口；`applyTheme()`
+  应用配色，`saveSettings()` 写回 `config.json`。
+- 多语言：切换语言后调用 `rebuildQuickItems()` 重建侧边栏；文本统一通过
+  `i18n::tr()` / `i18n::tf()` 获取。
 
 ### 后台任务
 
@@ -125,6 +127,8 @@ where.exe ninja
   `pollTasks()` 与 `pollDirectory()`。`dirLoading` 为真时列表显示
   `LoadingDirectory`。
 - 快速连续切换目录时，旧代次结果会被忽略；导航失败时恢复到上一个有效目录。
+- 权限错误通过 `DirLoadResult::permissionDenied` / `deniedPath` 传回 UI；
+  `permissionDeniedDialog()` 弹出提示并建议以 sudo 重新启动 TExplorer。
 - 不要在 UI 线程对网络路径执行 `fs::is_directory()` / `fs::weakly_canonical()`
   等可能阻塞的操作；绘制期的路径比较使用 `samePathFast()`。
 - `DirectoryLoader` 析构时会 join 所有读取线程，因此退出程序会等待目录读取结束。
@@ -163,11 +167,14 @@ where.exe ninja
 - 英文单复数使用 `i18n::itemWord(n)`；中文可复用同一词。
 - 语言优先级：`--lang` > `TEXPLORER_LANG` > 可执行文件同目录的 `config.json` >
   `LC_ALL` / `LC_MESSAGES` / `LANG` > 简体中文。
-- `config.json` 目前只保存 `{"language":"en|zh|zh_TW|meme"}`；首次运行自动创建，
-  动作菜单切换语言后写回。读写失败不应阻止启动，保存失败时给用户提示。
+- `config.json` 保存 `language`、`theme`（`dark|light|classic`）和
+  `highContrast`；首次运行自动创建，设置面板修改后写回。
+  读写失败不应阻止启动，保存失败时给用户提示。
 - `plat::executableDir()` 用于定位可执行文件目录，不要把配置路径硬编码到源码。
-- 启动参数 `--lang en|zh|zh_TW|meme`；运行中通过动作菜单的“语言”项切换。
+- 启动参数 `--lang en|zh|zh_TW|meme`；运行中通过动作菜单的“设置”面板切换语言。
 - 切换语言后调用 `rebuildQuickItems()` 和 `refresh()`，使侧边栏、表头、状态栏等立即更新。
+- 主题由 `Theme` 枚举和 `applyTheme()` 统一应用；不要在绘制代码里散落颜色值。
+- 设置面板的下拉框使用 `popupChoice()`，保持键盘、鼠标和悬停行为与动作菜单一致。
 - `plat::userLocations()` / `rootLocations()` 的标签也使用 `i18n`，不要在平台层硬编码。
 - 不要用 `OK` 作为 `Key` 名称：curses 会定义同名宏，使用 `Key::Ok`。
 - 梗体中文包含刻意加入的 Linux 梗；调整文案时保留这种风格，不要改成正式翻译。
@@ -186,12 +193,14 @@ where.exe ninja
 
 ### 颜色与主题
 
-- 256 色终端使用深灰主题：
-  - `pair 1`：选中项
-  - `pair 2`：界面框架
-  - `pair 3`：普通悬停
-  - `pair 4`：选中项悬停
-- 非 256 色终端回退到 `A_REVERSE` / `A_BOLD`。
+- 主题通过 `Theme` 枚举选择：深色、浅色、经典，均通过 `assume_default_colors()`
+  设置自己的默认背景。
+- 深色沿用深灰 256 色配色，默认背景为深灰。
+- 浅色使用黑字白底，自定义色对背景使用 256 色白（231）。
+- 经典主题复刻初代配色：黑底白字，选中项黑底青色，框架使用 `A_REVERSE`。
+- 高对比度开启时加粗控件，并改用纯黑/纯白配黄、青、蓝强调色，增强选中和悬停对比。
+- 256 色终端使用主题对应的 5 组颜色；非 256 色终端回退到基础 ANSI 色 /
+  `A_REVERSE` / `A_BOLD`。
 - 禁用控件不应显示悬停高亮。
 
 ### 标签页与全局设置
@@ -276,9 +285,11 @@ cmake --build build
    - 鼠标点击、双击、滚轮、悬停、滚动条拖动
    - 窄终端和窗口 resize
    - 中文、emoji、宽字符截断
-   - 四种界面语言、`--lang`、`TEXPLORER_LANG` 和动作菜单语言切换
-   - `config.json` 的读取、首次创建、切换语言写回和不可写时的失败提示
-   - 窄终端下的语言选择对话框
+   - 四种界面语言、`--lang`、`TEXPLORER_LANG` 和设置面板语言切换
+   - 设置面板的语言 / 主题下拉框、高对比度开关、帮助 / 关于和悬停 / 鼠标操作
+   - 深色、浅色白底、经典初代配色和高对比度配色
+   - `config.json` 的读取、首次创建、语言 / 主题 / 高对比度写回和不可写时的失败提示
+   - 窄终端下的设置面板
    - 回收站操作
    - 后台粘贴、移入回收站、永久删除、还原和清空回收站
    - 任务中心按钮的旋转指示、悬停、点击、实时进度和结果状态
