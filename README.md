@@ -1,4 +1,5 @@
-# TExplorer
+![title](image/title.jpg)
+<h1 style="text-align:center">TExplorer</h1>
 
 TExplorer 是一个使用 C++17 编写的终端文件管理器，同时支持 Linux、macOS 和 Windows。界面与操作方式参考 Windows 资源管理器，支持键盘、鼠标、标签页、地址栏导航，
 以及英文、简体中文、繁体中文和梗体中文界面。
@@ -33,6 +34,20 @@ Linux 下基于 ncursesw，macOS 下使用系统 curses，Windows 下基于 PDCu
 3. 表头：名称、修改日期、类型、大小，可点击排序
 4. 主体：左侧导航窗格，右侧文件列表
 5. 底部：左侧任务中心按钮，右侧状态栏（快捷键可在 `F1` 或设置面板的“帮助”中查看）
+
+## 截图
+
+主界面
+![screenshot1](image/screenshot1.png)
+
+动作菜单
+![screenshot2](image/screenshot2.png)
+
+设置
+![screenshot3](image/screenshot3.png)
+
+任务中心
+![screenshot4](image/screenshot4.png)
 
 ## 构建
 
