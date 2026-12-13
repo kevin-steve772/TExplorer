@@ -1,0 +1,58 @@
+name: Bug 报告
+description: 报告一个可以复现的问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢报告问题。请尽量完整地填写下面的信息，方便定位和修复。
+  - type: textarea
+    id: bug-description
+    attributes:
+      label: Bug 描述
+      description: 请描述发生了什么问题，以及它造成了什么影响。
+      placeholder: 例如：在浅色主题下切换标签页后，列表选中项的背景色错误。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤
+      description: 请提供可以稳定复现该问题的步骤。
+      placeholder: |
+        1. 启动 TExplorer
+        2. 打开设置，切换到 ...
+        3. 进入某个目录，按下 ...
+        4. 观察到 ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: 预期行为
+      description: 你期望发生什么？
+    validations:
+      required: false
+  - type: input
+    id: environment
+    attributes:
+      label: 环境信息
+      description: 操作系统、终端、TExplorer 版本，以及是否使用 256 色 / 鼠标等。
+      placeholder: 例如：Linux, kitty 0.34, TExplorer v1.2.0
+    validations:
+      required: false
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: 附加信息
+      description: 截图、录屏、日志或其他可能有帮助的内容。
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前检查
+      options:
+        - label: 我已搜索过现有的 Issue 和 PR，确认没有重复。
+          required: true
