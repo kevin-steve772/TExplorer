@@ -1112,6 +1112,7 @@ private:
     fs::path current;
     fs::path trashFiles;
     fs::path trashInfo;
+    std::vector<Entry> allEntries;
     std::vector<Entry> entries;
     std::vector<fs::path> history;
     int histPos = 0;
@@ -1161,6 +1162,8 @@ private:
     std::string searchBuf;
     std::chrono::steady_clock::time_point searchTime;
     bool searchActive = false;
+    std::string searchQuery;
+    bool searchEditing = false;
     std::chrono::steady_clock::time_point lastClickTime;
     int lastClickX = -1, lastClickY = -1;
     std::chrono::steady_clock::time_point lastRightTime;
@@ -1184,6 +1187,7 @@ private:
     int colSizeX = 0, colSizeW = 0;
     Rect headerNameR, headerDateR, headerTypeR, headerSizeR;
     Rect taskButtonRect;
+    Rect searchBoxRect;
     std::vector<Btn> toolbarButtons;
     std::vector<TabState> tabs;
     int activeTab = 0;
@@ -1209,6 +1213,7 @@ private:
     void draw();
     void drawTabs();
     void drawAddress();
+    void drawSearchBox();
     void drawSidebar();
     void drawList();
     void drawScrollbar();
@@ -1218,6 +1223,9 @@ private:
     void refresh(bool fallbackToCwd = false);
     bool pollDirectory();
     void sortEntries();
+    void applySearchFilter(bool selectFirst = false);
+    void clearSearch();
+    void removeLastSearchChar();
     void applySort(SortKey k);
     void ensureVisible();
     void setStatus(const std::string& msg) { statusMessage = msg; }
@@ -1498,10 +1506,16 @@ void App::initState(const fs::path& start) {
     history.clear();
     history.push_back(current);
     histPos = 0;
+    allEntries.clear();
+    entries.clear();
     cursor = 0;
     scroll = 0;
     anchor = 0;
     selected.clear();
+    searchQuery.clear();
+    searchEditing = false;
+    searchActive = false;
+    searchBuf.clear();
 
     fs::path trashBase = plat::trashBaseDir();
     trashFiles = trashBase / "files";
@@ -1572,6 +1586,16 @@ void App::computeLayout() {
     headerTypeR = Rect{headerY, colTypeX, 1, colTypeW};
     headerSizeR = Rect{headerY, colSizeX, 1, colSizeW};
 
+    searchBoxRect = Rect{};
+    if (W >= 40) {
+        int sw = std::clamp(W / 5, 10, 24);
+        int maxSw = W - 13 - 1 - 8;
+        if (maxSw >= 8) {
+            sw = std::min(sw, maxSw);
+            searchBoxRect = Rect{addrY, W - 1 - sw, 1, sw};
+        }
+    }
+
     int taskW = utf8Cols(i18n::tr(i18n::Key::TaskCenter)) + 4;
     taskW = std::max(0, std::min(taskW, COLS - 4));
     taskButtonRect = Rect{statusY, 0, 1, taskW};
@@ -1597,6 +1621,8 @@ int App::hoverSignature(int x, int y) const {
         for (const auto& b : toolbarButtons)
             if (b.enabled && b.r.contains(y, x))
                 return 30000 + b.id;
+        if (searchBoxRect.w > 0 && searchBoxRect.contains(y, x))
+            return 45000;
         for (size_t i = 0; i < crumbRects.size(); ++i)
             if (crumbRects[i].contains(y, x))
                 return 40000 + (int)i;
@@ -1682,9 +1708,13 @@ void App::loadTab(int idx) {
     anchor = t.anchor;
     sortKey = t.sortKey;
     sortAsc = t.sortAsc;
+    allEntries.clear();
     entries.clear();
     pendingSelectName.clear();
+    searchQuery.clear();
+    searchEditing = false;
     searchActive = false;
+    searchBuf.clear();
     statusMessage.clear();
     refresh();
 }
@@ -1800,6 +1830,7 @@ void App::drawTabs() {
 
 void App::drawAddress() {
     wput(stdscr, addrY, 0, COLS, "", attrChrome);
+    int rightLimit = searchBoxRect.w > 0 ? searchBoxRect.x - 1 : COLS - 1;
 
     toolbarButtons.clear();
     struct Def {
@@ -1816,7 +1847,7 @@ void App::drawAddress() {
     for (const auto& d : defs) {
         std::string label = std::string(" ") + d.label + " ";
         int w = utf8Cols(label);
-        if (x + w >= COLS - 1)
+        if (x + w >= rightLimit)
             break;
         Rect r{addrY, x, 1, w};
         bool hov = d.enabled && mouseHover() && r.contains(mouseY, mouseX);
@@ -1833,7 +1864,7 @@ void App::drawAddress() {
         crumbPaths.clear();
         std::string lab = std::string(ICON_TRASH) + " " + i18n::tr(i18n::Key::Trash);
         int lw = utf8Cols(lab);
-        if (startX + lw <= COLS - 1) {
+        if (startX + lw <= rightLimit) {
             Rect r{addrY, startX, 1, lw};
             bool hov = mouseHover() && r.contains(mouseY, mouseX);
             wput(stdscr, addrY, startX, lw, lab,
@@ -1841,6 +1872,7 @@ void App::drawAddress() {
             crumbRects.push_back(r);
             crumbPaths.push_back(trashFiles);
         }
+        drawSearchBox();
         return;
     }
 
@@ -1868,7 +1900,7 @@ void App::drawAddress() {
 
     const int sepW = utf8Cols(" › ");
     const int ellW = utf8Cols("… › ");
-    int avail = COLS - startX - 1;
+    int avail = rightLimit - startX;
 
     int totalW = 0;
     for (size_t i = 0; i < labels.size(); ++i)
@@ -1909,7 +1941,7 @@ void App::drawAddress() {
         }
         std::string lab = labels[i];
         int lw = utf8Cols(lab);
-        if (x + lw > COLS - 1)
+        if (x + lw > rightLimit)
             break;
         Rect r{addrY, x, 1, lw};
         bool hov = mouseHover() && r.contains(mouseY, mouseX);
@@ -1920,6 +1952,36 @@ void App::drawAddress() {
         x += lw;
         first = false;
     }
+    drawSearchBox();
+}
+
+void App::drawSearchBox() {
+    if (searchBoxRect.w <= 0)
+        return;
+    int x = searchBoxRect.x;
+    int w = searchBoxRect.w;
+    bool hov = mouseHover() && searchBoxRect.contains(mouseY, mouseX);
+    chtype attr;
+    if (searchEditing)
+        attr = attrSel | A_BOLD;
+    else if (hov)
+        attr = !searchQuery.empty() ? (attrSelHover | A_BOLD)
+                                    : (attrHover | A_BOLD);
+    else if (!searchQuery.empty())
+        attr = attrChrome | A_BOLD;
+    else
+        attr = attrChrome | A_DIM;
+
+    int inner = std::max(0, w - 2);
+    std::string text;
+    if (searchEditing) {
+        text = utf8Clip(sanitize(searchQuery) + "▏", inner);
+    } else if (!searchQuery.empty()) {
+        text = utf8Clip(sanitize(searchQuery), inner);
+    } else {
+        text = utf8Clip(i18n::tr(i18n::Key::SearchPlaceholder), inner);
+    }
+    wput(stdscr, addrY, x, w, "[" + fitCols(text, inner) + "]", attr);
 }
 
 void App::drawSidebar() {
@@ -1999,8 +2061,11 @@ void App::drawList() {
         return;
 
     if (entries.empty()) {
-        std::string msg = i18n::tr(dirLoading ? i18n::Key::LoadingDirectory
-                                             : i18n::Key::EmptyFolder);
+        i18n::Key key = dirLoading ? i18n::Key::LoadingDirectory
+                                   : (!searchQuery.empty()
+                                          ? i18n::Key::NoSearchResults
+                                          : i18n::Key::EmptyFolder);
+        std::string msg = i18n::tr(key);
         wput(stdscr, rowsTop, listX, listW, centerCols(msg, listW), A_DIM);
         return;
     }
@@ -2163,8 +2228,94 @@ void App::drawStatus() {
         wput(stdscr, statusY, leftX, lw, left, attrChrome);
 }
 
+void App::applySearchFilter(bool selectFirst) {
+    std::string keepName = currentName();
+    std::string keepAnchorName;
+    if (anchor >= 0 && anchor < (int)entries.size())
+        keepAnchorName = entries[anchor].name;
+    int oldCursor = cursor;
+
+    entries.clear();
+    std::string key = asciiLower(searchQuery);
+    for (const auto& e : allEntries) {
+        if (!key.empty()) {
+            std::string nm = asciiLower(sanitize(e.name));
+            if (nm.find(key) == std::string::npos)
+                continue;
+        }
+        entries.push_back(e);
+    }
+
+    std::set<std::string> visible;
+    for (const auto& e : entries)
+        visible.insert(e.name);
+    for (auto sit = selected.begin(); sit != selected.end();) {
+        if (!visible.count(*sit))
+            sit = selected.erase(sit);
+        else
+            ++sit;
+    }
+
+    if (entries.empty()) {
+        cursor = 0;
+        scroll = 0;
+        anchor = 0;
+        selected.clear();
+        return;
+    }
+    if (selectFirst) {
+        cursor = 0;
+        scroll = 0;
+        anchor = 0;
+        selected.clear();
+        selected.insert(entries[0].name);
+        return;
+    }
+
+    auto findName = [this](const std::string& nm) {
+        if (nm.empty())
+            return -1;
+        for (size_t i = 0; i < entries.size(); ++i)
+            if (entries[i].name == nm)
+                return (int)i;
+        return -1;
+    };
+    int ci = findName(keepName);
+    cursor = ci >= 0 ? ci : std::clamp(oldCursor, 0, (int)entries.size() - 1);
+    int ai = findName(keepAnchorName);
+    anchor = ai >= 0 ? ai : cursor;
+    ensureVisible();
+}
+
+void App::clearSearch() {
+    searchQuery.clear();
+    searchEditing = false;
+    searchActive = false;
+    searchBuf.clear();
+    statusMessage.clear();
+    applySearchFilter(false);
+    if (selected.empty() && !entries.empty())
+        selected.insert(entries[cursor].name);
+}
+
+void App::removeLastSearchChar() {
+    if (searchQuery.empty())
+        return;
+    size_t p = prevUtf8Pos(searchQuery, searchQuery.size());
+    searchQuery.erase(p);
+    searchActive = false;
+    statusMessage.clear();
+    if (searchQuery.empty()) {
+        applySearchFilter(false);
+        if (selected.empty() && !entries.empty())
+            selected.insert(entries[cursor].name);
+    } else {
+        applySearchFilter(true);
+    }
+}
+
 void App::sortEntries() {
-    std::sort(entries.begin(), entries.end(), [this](const Entry& a, const Entry& b) {
+    std::sort(allEntries.begin(), allEntries.end(), [this](const Entry& a, const Entry& b) {
         if (a.isDir != b.isDir)
             return a.isDir;
         int cmp = 0;
@@ -2188,6 +2339,7 @@ void App::sortEntries() {
             cmp = plat::caseCmp(a.name.c_str(), b.name.c_str());
         return cmp < 0;
     });
+    applySearchFilter(false);
 }
 
 void App::applySort(SortKey k) {
@@ -2280,11 +2432,16 @@ bool App::pollDirectory() {
             anchor = dirPrevAnchor;
             selected = dirPrevSelected;
         } else {
+            allEntries.clear();
             entries.clear();
             selected.clear();
             cursor = 0;
             scroll = 0;
             anchor = 0;
+            searchQuery.clear();
+            searchEditing = false;
+            searchActive = false;
+            searchBuf.clear();
             freeOk = false;
             freeBytes = 0;
         }
@@ -2321,8 +2478,8 @@ bool App::pollDirectory() {
                                  sanitize(msg).c_str());
     }
 
-    entries = std::move(result.entries);
-    for (Entry& e : entries)
+    allEntries = std::move(result.entries);
+    for (Entry& e : allEntries)
         e.type = typeFor(e.path, e.isDir, e.isLink);
     sortEntries();
 
@@ -2431,11 +2588,15 @@ void App::navigate(const fs::path& p, bool addHistory) {
         history.push_back(current);
         histPos = (int)history.size() - 1;
     }
+    searchQuery.clear();
+    searchEditing = false;
+    searchActive = false;
+    searchBuf.clear();
+    entries = allEntries;
     selected.clear();
     cursor = 0;
     scroll = 0;
     anchor = 0;
-    searchActive = false;
     statusMessage.clear();
     refresh();
 }
@@ -2449,7 +2610,11 @@ void App::goBack() {
         scroll = 0;
         anchor = 0;
         pendingSelectName.clear();
+        searchQuery.clear();
+        searchEditing = false;
         searchActive = false;
+        searchBuf.clear();
+        entries = allEntries;
         statusMessage.clear();
         refresh();
     }
@@ -2464,7 +2629,11 @@ void App::goForward() {
         scroll = 0;
         anchor = 0;
         pendingSelectName.clear();
+        searchQuery.clear();
+        searchEditing = false;
         searchActive = false;
+        searchBuf.clear();
+        entries = allEntries;
         statusMessage.clear();
         refresh();
     }
@@ -3729,6 +3898,19 @@ void App::handleMouse() {
         return;
     }
 
+    if (left) {
+        if (searchBoxRect.w > 0 && searchBoxRect.contains(y, x)) {
+            searchEditing = true;
+            searchActive = false;
+            statusMessage.clear();
+            return;
+        }
+        if (searchEditing)
+            searchEditing = false;
+    } else if (right && searchEditing) {
+        searchEditing = false;
+    }
+
     if (left && y == toolbarY) {
         for (const auto& b : tabCloseButtons) {
             if (b.r.contains(y, x)) {
@@ -3992,6 +4174,45 @@ void App::showActionMenu(int px, int py) {
 }
 
 bool App::processKey(int k) {
+    if (searchEditing) {
+        switch (k) {
+        case KEY_UP:
+            moveCursor(-1);
+            return false;
+        case KEY_DOWN:
+            moveCursor(1);
+            return false;
+        case KEY_PPAGE:
+            moveCursor(-std::max(1, visibleRows - 1));
+            return false;
+        case KEY_NPAGE:
+            moveCursor(std::max(1, visibleRows - 1));
+            return false;
+        case KEY_HOME:
+            selectOnly(0);
+            return false;
+        case KEY_END:
+            selectOnly((int)entries.size() - 1);
+            return false;
+        case KEY_ENTER:
+            searchEditing = false;
+            if (!entries.empty())
+                openCurrent();
+            return false;
+        case KEY_BACKSPACE:
+        case KEY_DC:
+            removeLastSearchChar();
+            return false;
+        case KEY_MOUSE:
+            handleMouse();
+            return false;
+        case KEY_F(1):
+            showHelp();
+            return false;
+        default:
+            return false;
+        }
+    }
     switch (k) {
     case KEY_UP:
         moveCursor(-1);
@@ -4058,6 +4279,35 @@ bool App::processKey(int k) {
 }
 
 bool App::processChar(wint_t c) {
+    if (searchEditing) {
+        if (c == 27) {
+            clearSearch();
+        } else if (c == '\n' || c == '\r') {
+            searchEditing = false;
+            if (!entries.empty())
+                openCurrent();
+        } else if (c == 127 || c == 8) {
+            removeLastSearchChar();
+        } else if (c == 21) {
+            if (!searchQuery.empty()) {
+                searchQuery.clear();
+                searchActive = false;
+                statusMessage.clear();
+                applySearchFilter(false);
+                if (selected.empty() && !entries.empty())
+                    selected.insert(entries[cursor].name);
+            }
+        } else if (c >= 32) {
+            std::string u = toUtf8((wchar_t)c);
+            if (!u.empty() && utf8Cols(searchQuery) < 200) {
+                searchQuery += u;
+                searchActive = false;
+                statusMessage.clear();
+                applySearchFilter(true);
+            }
+        }
+        return false;
+    }
     if (c == 3) {
         copySel(false);
     } else if (c == 24) {
@@ -4081,6 +4331,16 @@ bool App::processChar(wint_t c) {
     } else if (c == 127 || c == 8) {
         goBack();
     } else if (c == 27) {
+        if (!searchQuery.empty())
+            clearSearch();
+        else {
+            searchActive = false;
+            searchBuf.clear();
+            statusMessage.clear();
+        }
+    } else if (c == 6 || c == '/') {
+        searchEditing = true;
+        searchActive = false;
         statusMessage.clear();
     } else if (c == 20) {
         newTab();

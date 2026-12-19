@@ -125,6 +125,8 @@ const Entry kEntries[] = {
     {Key::NewTabStatus, {"New tab", "新建标签页", "新增分頁", "开新分页，像 tmux new-window"}},
     {Key::CloseTabStatus, {"Tab closed", "已关闭标签页", "已關閉分頁", "分页关了，像 tmux kill-pane"}},
     {Key::EmptyFolder, {"This folder is empty", "此文件夹为空", "此資料夾是空的", "欸？我的东西呢？"}},
+    {Key::SearchPlaceholder, {"Search…", "搜索…", "搜尋…", "搜一下…"}},
+    {Key::NoSearchResults, {"No matching items", "没有匹配的项目", "沒有符合的項目", "搜不到，换个关键词吧"}},
     {Key::LoadingDirectory, {"Loading directory...", "正在读取目录…", "正在讀取目錄…", "目录在读，别催（可能在等 sftp）"}},
     {Key::StatusTotal, {"%zu %s", "共 %zu %s", "共 %zu %s", "目前有 %zu %s"}},
     {Key::StatusSelected, {", %zu %s selected", "，已选择 %zu %s", "，已選取 %zu %s", "，你选了 %zu %s"}},
@@ -346,10 +348,10 @@ const Entry kEntries[] = {
         "回收站：删除的项目进左侧回收站；可在里面还原或永久删除，没有 undo。",
     }},
     {Key::HelpLine14, {
-        "Esc clears status; type a filename prefix to jump quickly.",
-        "Esc 清除状态；直接输入文件名前缀可快速定位。",
-        "Esc 清除狀態；直接輸入檔名前綴可快速定位。",
-        "Esc 清除状态；直接输入文件名前缀可快速定位，比 find 快，但只找当前目录。",
+        "Esc clears search/status; / or Ctrl+F searches; type a prefix to jump.",
+        "Esc 清除搜索 / 状态；按 / 或 Ctrl+F 搜索；输入前缀可快速定位。",
+        "Esc 清除搜尋 / 狀態；按 / 或 Ctrl+F 搜尋；輸入前綴可快速定位。",
+        "Esc 清除搜索和状态；/ 或 Ctrl+F 开搜索框；直接打前缀也能定位，不用 find。",
     }},
 
     {Key::About, {"About", "关于", "關於", "关于（谁写的？）"}},

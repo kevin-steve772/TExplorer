@@ -81,6 +81,8 @@ enum class Key {
     NewTabStatus,
     CloseTabStatus,
     EmptyFolder,
+    SearchPlaceholder,
+    NoSearchResults,
     LoadingDirectory,
     StatusTotal,
     StatusSelected,

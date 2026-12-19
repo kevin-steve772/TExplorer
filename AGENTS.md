@@ -79,15 +79,19 @@ where.exe ninja
 
 `App` 定义在 `src/main.cpp`，核心成员和方法：
 
-- 状态：`current`、`entries`、`selected`、`cursor`、`scroll`、`tabs`、`clipboard`。
+- 状态：`current`、`allEntries`、`entries`、`selected`、`cursor`、`scroll`、`tabs`、`clipboard`、
+  `searchQuery`、`searchEditing`。
 - 后台任务：`taskManager`、`spinnerFrame`、`notifiedTasks` 保存任务队列、旋转帧和已通知结果。
 - 目录读取：`dirLoader`、`dirGeneration`、`dirLoading` 保存异步读取器、结果代次和加载状态。
 - 标签页：`TabState` 保存每个标签的路径、历史、选择、光标、滚动位置和排序状态。
 - 布局：`computeLayout()` 计算工具栏、地址栏、表头、列表、侧边栏、状态栏和任务中心按钮的矩形。
 - 绘制：`draw()` 调用 `drawTabs()`、`drawAddress()`、`drawSidebar()`、`drawList()`、
-  `drawScrollbar()`、`drawStatus()`；`drawStatus()` 负责左下角任务中心按钮和旋转指示。
+  `drawScrollbar()`、`drawStatus()`；`drawAddress()` 调用 `drawSearchBox()` 绘制地址栏右侧搜索框；
+  `drawStatus()` 负责左下角任务中心按钮和旋转指示。
 - 鼠标：`handleMouse()` 处理点击、双击、右键、滚轮、悬停、滚动条拖动和任务中心按钮。
-- 键盘：`processKey()` 处理功能键，`processChar()` 处理普通字符和快捷键。
+- 键盘：`processKey()` 处理功能键，`processChar()` 处理普通字符和快捷键；搜索框聚焦时
+  `/` 与 `Ctrl+F` 进入编辑，输入经 `applySearchFilter()` 过滤列表，`Backspace` 删除字符，
+  `Esc` 清除筛选，`Enter` 打开当前匹配项。
 - 操作：`navigate()`、`openCurrent()`、`copySel()`、`paste()`、`deleteSelection()`、
   `moveToTrash()`、`restoreSelection()` 等。
 - 对话框：`showDialog()`、`inputDialog()`、`popupMenu()`，各自是独立窗口和事件循环。
@@ -123,7 +127,9 @@ where.exe ninja
   不要在工作线程调用 `i18n`、`typeFor()` 或访问 `App` / curses 状态。
 - `typeFor()` 和 `sortEntries()` 在 UI 线程应用结果时执行；`pollDirectory()`
   负责保留光标 / 选择、处理导航失败回退和启动路径 fallback。
-- `refresh()` 只发起请求；主循环在 100ms 超时和每次输入后同时调用
+- `entries` 是经过搜索过滤后的可见列表，原始目录项保存在 `allEntries`；
+  `applySearchFilter()` 负责由 `allEntries` 生成 `entries` 并保持光标 / 选择有效。
+  `refresh()` 只发起请求；主循环在 100ms 超时和每次输入后同时调用
   `pollTasks()` 与 `pollDirectory()`。`dirLoading` 为真时列表显示
   `LoadingDirectory`。
 - 快速连续切换目录时，旧代次结果会被忽略；导航失败时恢复到上一个有效目录。
@@ -186,7 +192,8 @@ where.exe ninja
   `tabCloseButtons`、`crumbRects`、`sidebarRects`。
 - 主界面的悬停高亮依赖 `hoverSignature()` 和 `mouseHover()`。
   新增或移动可交互控件时，必须同时更新绘制逻辑和 `hoverSignature()`，
-  否则鼠标移动时可能不会重绘，或悬停状态残留。
+  否则鼠标移动时可能不会重绘，或悬停状态残留。搜索框使用 `searchBoxRect`，
+  由 `computeLayout()` 计算，`hoverSignature()` 返回 `45000`。
 - 滚动条是单列滑块：非活动 `⏐`，悬停/拖动 `┃`；拖动区域为最后两列。
 - 对话框和右键菜单是独立窗口，通过 `REPORT_MOUSE_POSITION` 处理悬停；
   修改它们的按钮/菜单项布局时，同步更新悬停命中逻辑。
@@ -281,6 +288,7 @@ cmake --build build
 3. 手动检查受影响功能：
    - 键盘导航、标签页切换/关闭、地址栏和面包屑
    - 文件选择、多选、排序、隐藏文件、侧边栏
+   - 搜索框：`/` / `Ctrl+F` / 鼠标点击聚焦、实时过滤、无结果提示、`Esc` 清除、刷新保留筛选、切换目录清除搜索
    - 右键菜单、对话框、输入框
    - 鼠标点击、双击、滚轮、悬停、滚动条拖动
    - 窄终端和窗口 resize
