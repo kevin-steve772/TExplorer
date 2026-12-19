@@ -359,6 +359,64 @@ static std::string asciiLower(std::string s) {
     return s;
 }
 
+static std::string inputView(const std::string& raw, size_t cursor, int width) {
+    if (width <= 0)
+        return "";
+    std::string s = sanitize(raw);
+    if (cursor > s.size())
+        cursor = s.size();
+
+    std::string withCursor = s.substr(0, cursor) + "▏" + s.substr(cursor);
+    if (utf8Cols(withCursor) <= width)
+        return fitCols(withCursor, width);
+
+    std::vector<size_t> bpos;
+    bpos.push_back(0);
+    size_t p = 0;
+    while (p < s.size()) {
+        p = nextUtf8Pos(s, p);
+        bpos.push_back(p);
+    }
+    size_t ci = 0;
+    while (ci < bpos.size() && bpos[ci] < cursor)
+        ++ci;
+    if (ci >= bpos.size())
+        ci = bpos.size() - 1;
+    cursor = bpos[ci];
+
+    int rem = width - 1;
+    int totalBefore = utf8Cols(s.substr(0, cursor));
+    int totalAfter = utf8Cols(s.substr(cursor));
+    int rightBudget = std::min(totalAfter, rem / 2);
+    int leftBudget = rem - rightBudget;
+    if (leftBudget > totalBefore) {
+        rightBudget = std::min(totalAfter, rightBudget + (leftBudget - totalBefore));
+        leftBudget = std::min(totalBefore, rem - rightBudget);
+    }
+
+    size_t li = ci;
+    int usedLeft = 0;
+    while (li > 0) {
+        int w = utf8Cols(s.substr(bpos[li - 1], bpos[li] - bpos[li - 1]));
+        if (usedLeft + w > leftBudget)
+            break;
+        --li;
+        usedLeft += w;
+    }
+    size_t ri = ci;
+    int usedRight = 0;
+    while (ri + 1 < bpos.size()) {
+        int w = utf8Cols(s.substr(bpos[ri], bpos[ri + 1] - bpos[ri]));
+        if (usedRight + w > rem - usedLeft)
+            break;
+        ++ri;
+        usedRight += w;
+    }
+    std::string view = s.substr(bpos[li], cursor - bpos[li]) + "▏" +
+                       s.substr(cursor, bpos[ri] - cursor);
+    return fitCols(view, width);
+}
+
 static std::string humanSize(uintmax_t n) {
     const char* units[] = {"B", "KB", "MB", "GB", "TB", "PB"};
     double v = (double)n;
@@ -1029,6 +1087,110 @@ private:
     std::vector<Job> jobs_;
 };
 
+struct PathCompletionResult {
+    std::uint64_t generation = 0;
+    std::string dirDisplay;
+    std::string prefix;
+    char sep = '/';
+    std::vector<std::string> names;
+    std::vector<char> dirs;
+};
+
+static PathCompletionResult loadPathCompletion(const fs::path& dir,
+                                               const std::string& prefix) {
+    PathCompletionResult result;
+    try {
+        std::string lowerPrefix = asciiLower(prefix);
+        std::error_code ec;
+        fs::directory_iterator it(
+            dir, fs::directory_options::skip_permission_denied, ec);
+        fs::directory_iterator end;
+        while (!ec && it != end) {
+            fs::path p = it->path();
+            std::string nm = plat::pathToUtf8(p.filename());
+            bool hidden = plat::isHidden(p);
+            if ((!hidden || !prefix.empty()) &&
+                asciiLower(nm).rfind(lowerPrefix, 0) == 0) {
+                std::error_code e2;
+                bool isDir = it->is_directory(e2);
+                result.names.push_back(nm);
+                result.dirs.push_back(isDir ? 1 : 0);
+            }
+            it.increment(ec);
+        }
+    } catch (...) {
+    }
+    return result;
+}
+
+class PathCompleter {
+public:
+    ~PathCompleter() {
+        for (Job& job : jobs_) {
+            if (!job.future.valid())
+                continue;
+            try {
+                job.future.get();
+            } catch (...) {
+            }
+        }
+    }
+
+    bool request(const fs::path& dir, const std::string& prefix,
+                 const std::string& dirDisplay, char sep,
+                 std::uint64_t generation) {
+        try {
+            auto future = std::async(
+                std::launch::async,
+                [dir, prefix, dirDisplay, sep, generation]() {
+                    PathCompletionResult result =
+                        loadPathCompletion(dir, prefix);
+                    result.generation = generation;
+                    result.dirDisplay = dirDisplay;
+                    result.prefix = prefix;
+                    result.sep = sep;
+                    return result;
+                });
+            jobs_.push_back(Job{generation, std::move(future)});
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool poll(PathCompletionResult& out) {
+        bool found = false;
+        PathCompletionResult best;
+        for (auto it = jobs_.begin(); it != jobs_.end();) {
+            if (it->future.wait_for(std::chrono::milliseconds(0)) !=
+                std::future_status::ready) {
+                ++it;
+                continue;
+            }
+            try {
+                PathCompletionResult result = it->future.get();
+                if (!found || result.generation > best.generation) {
+                    best = std::move(result);
+                    found = true;
+                }
+            } catch (...) {
+            }
+            it = jobs_.erase(it);
+        }
+        if (found)
+            out = std::move(best);
+        return found;
+    }
+
+private:
+    struct Job {
+        std::uint64_t generation = 0;
+        std::future<PathCompletionResult> future;
+    };
+
+    std::vector<Job> jobs_;
+};
+
 class App {
 public:
     explicit App(fs::path start, Theme theme = Theme::Dark,
@@ -1132,6 +1294,8 @@ private:
     DirectoryLoader dirLoader;
     std::uint64_t dirGeneration = 0;
     bool dirLoading = false;
+    PathCompleter pathCompleter;
+    std::uint64_t pathCompletionGeneration = 0;
     std::string refreshKeepName;
     std::string refreshKeepAnchor;
     int refreshOldCursor = 0;
@@ -1164,6 +1328,10 @@ private:
     bool searchActive = false;
     std::string searchQuery;
     bool searchEditing = false;
+    size_t searchCursor = 0;
+    std::string pathInput;
+    bool pathEditing = false;
+    size_t pathCursor = 0;
     std::chrono::steady_clock::time_point lastClickTime;
     int lastClickX = -1, lastClickY = -1;
     std::chrono::steady_clock::time_point lastRightTime;
@@ -1177,6 +1345,7 @@ private:
     Rect scrollThumbRect, scrollTrackRect;
 
     int toolbarY = 0, addrY = 1, contentTop = 2, contentBottom = 0;
+    int crumbAreaX = 13;
     int statusY = 0;
     int sidebarW = 0;
     int listX = 0, listW = 0;
@@ -1225,7 +1394,16 @@ private:
     void sortEntries();
     void applySearchFilter(bool selectFirst = false);
     void clearSearch();
+    void updateSearchResults();
     void removeLastSearchChar();
+    void deleteForwardSearchChar();
+    void startPathEdit();
+    void commitPathInput();
+    void removeLastPathChar();
+    void deleteForwardPathChar();
+    void requestPathCompletion();
+    void applyPathCompletion(const PathCompletionResult& result);
+    bool pollPathCompletion();
     void applySort(SortKey k);
     void ensureVisible();
     void setStatus(const std::string& msg) { statusMessage = msg; }
@@ -1471,6 +1649,8 @@ void App::run() {
                 dirty = true;
             if (pollDirectory())
                 dirty = true;
+            if (pollPathCompletion())
+                dirty = true;
             if (dirty)
                 draw();
             continue;
@@ -1485,6 +1665,8 @@ void App::run() {
         } else {
             bool dirty = pollTasks();
             if (pollDirectory())
+                dirty = true;
+            if (pollPathCompletion())
                 dirty = true;
             if (!skipDraw || dirty)
                 draw();
@@ -1514,6 +1696,7 @@ void App::initState(const fs::path& start) {
     selected.clear();
     searchQuery.clear();
     searchEditing = false;
+    searchCursor = 0;
     searchActive = false;
     searchBuf.clear();
 
@@ -1713,6 +1896,7 @@ void App::loadTab(int idx) {
     pendingSelectName.clear();
     searchQuery.clear();
     searchEditing = false;
+    searchCursor = 0;
     searchActive = false;
     searchBuf.clear();
     statusMessage.clear();
@@ -1858,6 +2042,19 @@ void App::drawAddress() {
         x += w + 1;
     }
     int startX = x;
+    crumbAreaX = startX;
+
+    if (pathEditing) {
+        crumbRects.clear();
+        crumbPaths.clear();
+        int fieldW = rightLimit - startX;
+        if (fieldW > 0) {
+            wput(stdscr, addrY, startX, fieldW,
+                 inputView(pathInput, pathCursor, fieldW), attrChrome | A_BOLD);
+        }
+        drawSearchBox();
+        return;
+    }
 
     if (inTrash()) {
         crumbRects.clear();
@@ -1975,7 +2172,7 @@ void App::drawSearchBox() {
     int inner = std::max(0, w - 2);
     std::string text;
     if (searchEditing) {
-        text = utf8Clip(sanitize(searchQuery) + "▏", inner);
+        text = inputView(searchQuery, searchCursor, inner);
     } else if (!searchQuery.empty()) {
         text = utf8Clip(sanitize(searchQuery), inner);
     } else {
@@ -2290,6 +2487,7 @@ void App::applySearchFilter(bool selectFirst) {
 void App::clearSearch() {
     searchQuery.clear();
     searchEditing = false;
+    searchCursor = 0;
     searchActive = false;
     searchBuf.clear();
     statusMessage.clear();
@@ -2298,11 +2496,7 @@ void App::clearSearch() {
         selected.insert(entries[cursor].name);
 }
 
-void App::removeLastSearchChar() {
-    if (searchQuery.empty())
-        return;
-    size_t p = prevUtf8Pos(searchQuery, searchQuery.size());
-    searchQuery.erase(p);
+void App::updateSearchResults() {
     searchActive = false;
     statusMessage.clear();
     if (searchQuery.empty()) {
@@ -2312,6 +2506,187 @@ void App::removeLastSearchChar() {
     } else {
         applySearchFilter(true);
     }
+}
+
+void App::removeLastSearchChar() {
+    if (searchCursor == 0)
+        return;
+    size_t p = prevUtf8Pos(searchQuery, searchCursor);
+    searchQuery.erase(p, searchCursor - p);
+    searchCursor = p;
+    updateSearchResults();
+}
+
+void App::deleteForwardSearchChar() {
+    if (searchCursor >= searchQuery.size())
+        return;
+    size_t p = nextUtf8Pos(searchQuery, searchCursor);
+    searchQuery.erase(searchCursor, p - searchCursor);
+    updateSearchResults();
+}
+
+void App::startPathEdit() {
+    ++pathCompletionGeneration;
+    pathInput = plat::pathToUtf8(current);
+    pathCursor = pathInput.size();
+    pathEditing = true;
+    searchEditing = false;
+    searchActive = false;
+    statusMessage.clear();
+}
+
+void App::commitPathInput() {
+    ++pathCompletionGeneration;
+    std::string raw = pathInput;
+    pathEditing = false;
+    if (raw.empty())
+        return;
+
+    fs::path target;
+    if (raw[0] == '~' &&
+        (raw.size() == 1 || raw[1] == '/' || raw[1] == '\\')) {
+        fs::path home = plat::homeDir();
+        target = raw.size() == 1 ? home
+                                 : home / plat::pathFromUtf8(raw.substr(2));
+    } else {
+        target = plat::pathFromUtf8(raw);
+    }
+    if (target.empty())
+        return;
+    if (!target.is_absolute())
+        target = current / target;
+    target = target.lexically_normal();
+    while (target.filename().empty() && !target.parent_path().empty() &&
+           target.parent_path() != target)
+        target = target.parent_path();
+    navigate(target);
+}
+
+void App::removeLastPathChar() {
+    ++pathCompletionGeneration;
+    statusMessage.clear();
+    if (pathCursor == 0)
+        return;
+    size_t p = prevUtf8Pos(pathInput, pathCursor);
+    pathInput.erase(p, pathCursor - p);
+    pathCursor = p;
+}
+
+void App::deleteForwardPathChar() {
+    ++pathCompletionGeneration;
+    statusMessage.clear();
+    if (pathCursor >= pathInput.size())
+        return;
+    size_t p = nextUtf8Pos(pathInput, pathCursor);
+    pathInput.erase(pathCursor, p - pathCursor);
+}
+
+void App::requestPathCompletion() {
+    std::string raw = pathInput;
+    if (raw.empty())
+        return;
+    char sep = static_cast<char>(fs::path::preferred_separator);
+    if (raw == "~") {
+        ++pathCompletionGeneration;
+        pathInput = "~" + std::string(1, sep);
+        pathCursor = pathInput.size();
+        statusMessage.clear();
+        return;
+    }
+
+    std::string dirDisplay;
+    std::string prefix;
+    size_t sepPos = raw.find_last_of("/\\");
+    if (sepPos == std::string::npos) {
+        prefix = raw;
+    } else {
+        dirDisplay = raw.substr(0, sepPos + 1);
+        prefix = raw.substr(sepPos + 1);
+        sep = raw[sepPos];
+    }
+
+    fs::path base;
+    if (dirDisplay.empty()) {
+        base = current;
+    } else if (dirDisplay[0] == '~' &&
+               (dirDisplay.size() == 1 || dirDisplay[1] == '/' ||
+                dirDisplay[1] == '\\')) {
+        if (dirDisplay.size() == 1)
+            base = plat::homeDir();
+        else
+            base = plat::homeDir() / plat::pathFromUtf8(dirDisplay.substr(2));
+    } else {
+        base = plat::pathFromUtf8(dirDisplay);
+        if (!base.is_absolute())
+            base = current / base;
+    }
+    base = base.lexically_normal();
+
+    std::uint64_t gen = ++pathCompletionGeneration;
+    statusMessage.clear();
+    if (!pathCompleter.request(base, prefix, dirDisplay, sep, gen))
+        statusMessage = i18n::tr(i18n::Key::NoSearchResults);
+}
+
+void App::applyPathCompletion(const PathCompletionResult& result) {
+    if (!pathEditing || result.generation != pathCompletionGeneration)
+        return;
+    if (result.names.empty()) {
+        statusMessage = i18n::tr(i18n::Key::NoSearchResults);
+        return;
+    }
+    if (result.names.size() == 1) {
+        std::string out = result.dirDisplay + result.names[0];
+        if (!result.dirs.empty() && result.dirs[0])
+            out += std::string(1, result.sep);
+        pathInput = out;
+        pathCursor = pathInput.size();
+        statusMessage.clear();
+        return;
+    }
+
+    std::vector<std::string> names = result.names;
+    std::sort(names.begin(), names.end(),
+              [](const std::string& a, const std::string& b) {
+                  return plat::caseCmp(a.c_str(), b.c_str()) < 0;
+              });
+    size_t commonLen = names[0].size();
+    for (size_t i = 1; i < names.size(); ++i) {
+        size_t k = 0;
+        size_t lim = std::min(commonLen, names[i].size());
+        while (k < lim && names[0][k] == names[i][k])
+            ++k;
+        commonLen = k;
+    }
+    std::string common = names[0].substr(0, commonLen);
+    if (common.size() > result.prefix.size() ||
+        (common.size() == result.prefix.size() && common != result.prefix)) {
+        pathInput = result.dirDisplay + common;
+        pathCursor = pathInput.size();
+        statusMessage.clear();
+        return;
+    }
+
+    std::string msg;
+    size_t shown = std::min<size_t>(names.size(), 8);
+    for (size_t i = 0; i < shown; ++i) {
+        if (i)
+            msg += "  ";
+        msg += sanitize(names[i]);
+    }
+    if (names.size() > shown)
+        msg += " …";
+    statusMessage = msg;
+}
+
+bool App::pollPathCompletion() {
+    PathCompletionResult result;
+    if (!pathCompleter.poll(result))
+        return false;
+    if (!pathEditing || result.generation != pathCompletionGeneration)
+        return false;
+    applyPathCompletion(result);
+    return true;
 }
 
 void App::sortEntries() {
@@ -2440,6 +2815,7 @@ bool App::pollDirectory() {
             anchor = 0;
             searchQuery.clear();
             searchEditing = false;
+            searchCursor = 0;
             searchActive = false;
             searchBuf.clear();
             freeOk = false;
@@ -2590,6 +2966,7 @@ void App::navigate(const fs::path& p, bool addHistory) {
     }
     searchQuery.clear();
     searchEditing = false;
+    searchCursor = 0;
     searchActive = false;
     searchBuf.clear();
     entries = allEntries;
@@ -2612,6 +2989,7 @@ void App::goBack() {
         pendingSelectName.clear();
         searchQuery.clear();
         searchEditing = false;
+        searchCursor = 0;
         searchActive = false;
         searchBuf.clear();
         entries = allEntries;
@@ -2631,6 +3009,7 @@ void App::goForward() {
         pendingSelectName.clear();
         searchQuery.clear();
         searchEditing = false;
+        searchCursor = 0;
         searchActive = false;
         searchBuf.clear();
         entries = allEntries;
@@ -3900,15 +4279,27 @@ void App::handleMouse() {
 
     if (left) {
         if (searchBoxRect.w > 0 && searchBoxRect.contains(y, x)) {
+            pathEditing = false;
+            if (!searchEditing)
+                searchCursor = searchQuery.size();
             searchEditing = true;
             searchActive = false;
             statusMessage.clear();
             return;
         }
+        if (pathEditing) {
+            bool onPathField = y == addrY && x >= crumbAreaX &&
+                               (searchBoxRect.w <= 0 || x < searchBoxRect.x);
+            if (!onPathField)
+                pathEditing = false;
+        }
         if (searchEditing)
             searchEditing = false;
-    } else if (right && searchEditing) {
-        searchEditing = false;
+    } else if (right) {
+        if (searchEditing)
+            searchEditing = false;
+        if (pathEditing)
+            pathEditing = false;
     }
 
     if (left && y == toolbarY) {
@@ -3962,6 +4353,12 @@ void App::handleMouse() {
             navigate(crumbPaths[i]);
             return;
         }
+    }
+    if (left && y == addrY && x >= crumbAreaX &&
+        (searchBoxRect.w <= 0 || x < searchBoxRect.x)) {
+        if (!pathEditing)
+            startPathEdit();
+        return;
     }
     for (size_t i = 0; i < sidebarRects.size(); ++i) {
         if (sidebarRects[i].contains(y, x) && i < sidebarIndex.size()) {
@@ -4174,6 +4571,44 @@ void App::showActionMenu(int px, int py) {
 }
 
 bool App::processKey(int k) {
+    if (pathEditing) {
+        switch (k) {
+        case KEY_ENTER:
+            commitPathInput();
+            return false;
+        case KEY_BACKSPACE:
+            removeLastPathChar();
+            return false;
+        case KEY_DC:
+            deleteForwardPathChar();
+            return false;
+        case KEY_LEFT:
+            if (pathCursor > 0)
+                pathCursor = prevUtf8Pos(pathInput, pathCursor);
+            return false;
+        case KEY_RIGHT:
+            if (pathCursor < pathInput.size())
+                pathCursor = nextUtf8Pos(pathInput, pathCursor);
+            return false;
+        case KEY_HOME:
+            pathCursor = 0;
+            return false;
+        case KEY_END:
+            pathCursor = pathInput.size();
+            return false;
+        case KEY_MOUSE:
+            handleMouse();
+            return false;
+        case KEY_F(1):
+            showHelp();
+            return false;
+        case '\t':
+            requestPathCompletion();
+            return false;
+        default:
+            return false;
+        }
+    }
     if (searchEditing) {
         switch (k) {
         case KEY_UP:
@@ -4182,6 +4617,14 @@ bool App::processKey(int k) {
         case KEY_DOWN:
             moveCursor(1);
             return false;
+        case KEY_LEFT:
+            if (searchCursor > 0)
+                searchCursor = prevUtf8Pos(searchQuery, searchCursor);
+            return false;
+        case KEY_RIGHT:
+            if (searchCursor < searchQuery.size())
+                searchCursor = nextUtf8Pos(searchQuery, searchCursor);
+            return false;
         case KEY_PPAGE:
             moveCursor(-std::max(1, visibleRows - 1));
             return false;
@@ -4189,10 +4632,10 @@ bool App::processKey(int k) {
             moveCursor(std::max(1, visibleRows - 1));
             return false;
         case KEY_HOME:
-            selectOnly(0);
+            searchCursor = 0;
             return false;
         case KEY_END:
-            selectOnly((int)entries.size() - 1);
+            searchCursor = searchQuery.size();
             return false;
         case KEY_ENTER:
             searchEditing = false;
@@ -4200,8 +4643,10 @@ bool App::processKey(int k) {
                 openCurrent();
             return false;
         case KEY_BACKSPACE:
-        case KEY_DC:
             removeLastSearchChar();
+            return false;
+        case KEY_DC:
+            deleteForwardSearchChar();
             return false;
         case KEY_MOUSE:
             handleMouse();
@@ -4279,6 +4724,33 @@ bool App::processKey(int k) {
 }
 
 bool App::processChar(wint_t c) {
+    if (pathEditing) {
+        if (c == '\t') {
+            requestPathCompletion();
+            return false;
+        }
+        ++pathCompletionGeneration;
+        if (c == 27) {
+            pathEditing = false;
+            statusMessage.clear();
+        } else if (c == '\n' || c == '\r') {
+            commitPathInput();
+        } else if (c == 127 || c == 8) {
+            removeLastPathChar();
+        } else if (c == 21) {
+            pathInput.clear();
+            pathCursor = 0;
+            statusMessage.clear();
+        } else if (c >= 32) {
+            std::string u = toUtf8((wchar_t)c);
+            if (!u.empty() && utf8Cols(pathInput) < 1024) {
+                pathInput.insert(pathCursor, u);
+                pathCursor += u.size();
+                statusMessage.clear();
+            }
+        }
+        return false;
+    }
     if (searchEditing) {
         if (c == 27) {
             clearSearch();
@@ -4289,21 +4761,17 @@ bool App::processChar(wint_t c) {
         } else if (c == 127 || c == 8) {
             removeLastSearchChar();
         } else if (c == 21) {
-            if (!searchQuery.empty()) {
+            if (!searchQuery.empty() || searchCursor != 0) {
                 searchQuery.clear();
-                searchActive = false;
-                statusMessage.clear();
-                applySearchFilter(false);
-                if (selected.empty() && !entries.empty())
-                    selected.insert(entries[cursor].name);
+                searchCursor = 0;
+                updateSearchResults();
             }
         } else if (c >= 32) {
             std::string u = toUtf8((wchar_t)c);
             if (!u.empty() && utf8Cols(searchQuery) < 200) {
-                searchQuery += u;
-                searchActive = false;
-                statusMessage.clear();
-                applySearchFilter(true);
+                searchQuery.insert(searchCursor, u);
+                searchCursor += u.size();
+                updateSearchResults();
             }
         }
         return false;
@@ -4340,6 +4808,7 @@ bool App::processChar(wint_t c) {
         }
     } else if (c == 6 || c == '/') {
         searchEditing = true;
+        searchCursor = searchQuery.size();
         searchActive = false;
         statusMessage.clear();
     } else if (c == 20) {

@@ -300,10 +300,10 @@ const Entry kEntries[] = {
         "导航：Backspace 后退，Ctrl+U 上一级，Ctrl+B 开关侧栏。",
     }},
     {Key::HelpLine6, {
-        "Address bar: < back, > forward, ^ up; click breadcrumbs to jump.",
-        "地址栏：< 后退，> 前进，^ 上一级；点击面包屑跳转。",
-        "網址列：< 上一頁，> 下一頁，^ 上一層；點擊麵包屑跳轉。",
-        "地址栏：< 后退，> 前进，^ 上一级；点面包屑跳转，比 cd 直观一点。",
+        "Address bar: < back, > forward, ^ up; click breadcrumbs to jump, blank area to type a path (Tab completes, left/right moves cursor).",
+        "地址栏：< 后退，> 前进，^ 上一级；点击面包屑跳转，点击空白处输入路径（Tab 补全，←/→ 移动光标）。",
+        "網址列：< 上一頁，> 下一頁，^ 上一層；點擊麵包屑跳轉，點擊空白處輸入路徑（Tab 補全，←/→ 移動游標）。",
+        "地址栏：< 后退，> 前进，^ 上一级；点面包屑跳转，点空白处直接敲路径（Tab 自动补全，←/→ 挪光标，比 cd 还省事）。",
     }},
     {Key::HelpLine7, {
         "Files: F1 help, F2 rename, F4 properties, F5 refresh, F7 new folder.",
@@ -348,10 +348,10 @@ const Entry kEntries[] = {
         "回收站：删除的项目进左侧回收站；可在里面还原或永久删除，没有 undo。",
     }},
     {Key::HelpLine14, {
-        "Esc clears search/status; / or Ctrl+F searches; type a prefix to jump.",
-        "Esc 清除搜索 / 状态；按 / 或 Ctrl+F 搜索；输入前缀可快速定位。",
-        "Esc 清除搜尋 / 狀態；按 / 或 Ctrl+F 搜尋；輸入前綴可快速定位。",
-        "Esc 清除搜索和状态；/ 或 Ctrl+F 开搜索框；直接打前缀也能定位，不用 find。",
+        "Esc clears search/status; / or Ctrl+F searches; left/right move cursor; type a prefix to jump.",
+        "Esc 清除搜索 / 状态；按 / 或 Ctrl+F 搜索；←/→ 移动光标；输入前缀可快速定位。",
+        "Esc 清除搜尋 / 狀態；按 / 或 Ctrl+F 搜尋；←/→ 移動游標；輸入前綴可快速定位。",
+        "Esc 清除搜索和状态；/ 或 Ctrl+F 开搜索框；←/→ 挪光标；直接打前缀也能定位，不用 find。",
     }},
 
     {Key::About, {"About", "关于", "關於", "关于（谁写的？）"}},

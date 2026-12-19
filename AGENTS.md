@@ -80,18 +80,19 @@ where.exe ninja
 `App` 定义在 `src/main.cpp`，核心成员和方法：
 
 - 状态：`current`、`allEntries`、`entries`、`selected`、`cursor`、`scroll`、`tabs`、`clipboard`、
-  `searchQuery`、`searchEditing`。
+  `searchQuery`、`searchEditing`、`pathInput`、`pathEditing`。
 - 后台任务：`taskManager`、`spinnerFrame`、`notifiedTasks` 保存任务队列、旋转帧和已通知结果。
 - 目录读取：`dirLoader`、`dirGeneration`、`dirLoading` 保存异步读取器、结果代次和加载状态。
 - 标签页：`TabState` 保存每个标签的路径、历史、选择、光标、滚动位置和排序状态。
 - 布局：`computeLayout()` 计算工具栏、地址栏、表头、列表、侧边栏、状态栏和任务中心按钮的矩形。
 - 绘制：`draw()` 调用 `drawTabs()`、`drawAddress()`、`drawSidebar()`、`drawList()`、
   `drawScrollbar()`、`drawStatus()`；`drawAddress()` 调用 `drawSearchBox()` 绘制地址栏右侧搜索框；
-  `drawStatus()` 负责左下角任务中心按钮和旋转指示。
+  `drawStatus()` 负责左下角任务中心按钮和旋转指示；路径编辑时地址栏改为显示 `pathInput`。
 - 鼠标：`handleMouse()` 处理点击、双击、右键、滚轮、悬停、滚动条拖动和任务中心按钮。
 - 键盘：`processKey()` 处理功能键，`processChar()` 处理普通字符和快捷键；搜索框聚焦时
-  `/` 与 `Ctrl+F` 进入编辑，输入经 `applySearchFilter()` 过滤列表，`Backspace` 删除字符，
-  `Esc` 清除筛选，`Enter` 打开当前匹配项。
+  `/` 与 `Ctrl+F` 进入编辑，输入经 `applySearchFilter()` 过滤列表，`searchCursor` /
+  `pathCursor` 记录 UTF-8 字节位置，`←` / `→` / `Home` / `End` 移动光标，`Backspace` /
+  `Delete` 按光标删除；`Esc` 清除筛选，`Enter` 打开当前匹配项。
 - 操作：`navigate()`、`openCurrent()`、`copySel()`、`paste()`、`deleteSelection()`、
   `moveToTrash()`、`restoreSelection()` 等。
 - 对话框：`showDialog()`、`inputDialog()`、`popupMenu()`，各自是独立窗口和事件循环。
@@ -138,6 +139,8 @@ where.exe ninja
 - 不要在 UI 线程对网络路径执行 `fs::is_directory()` / `fs::weakly_canonical()`
   等可能阻塞的操作；绘制期的路径比较使用 `samePathFast()`。
 - `DirectoryLoader` 析构时会 join 所有读取线程，因此退出程序会等待目录读取结束。
+- 路径补全使用 `PathCompleter` 异步读取父目录，工作线程只捕获路径 / 前缀并在 UI 线程应用结果；
+  `pollPathCompletion()` 在 100ms 超时和每次输入后调用，`pathCompletionGeneration` 丢弃过期结果。
 
 ### 平台抽象
 
@@ -194,6 +197,12 @@ where.exe ninja
   新增或移动可交互控件时，必须同时更新绘制逻辑和 `hoverSignature()`，
   否则鼠标移动时可能不会重绘，或悬停状态残留。搜索框使用 `searchBoxRect`，
   由 `computeLayout()` 计算，`hoverSignature()` 返回 `45000`。
+- 点击地址栏面包屑后的空白区域（`crumbAreaX` 到搜索框之间，且未命中 `crumbRects`）进入
+  `pathEditing`，保留当前路径且光标停在末尾（不全选）；`startPathEdit()` /
+  `commitPathInput()` 处理输入，`Enter` 解析相对路径和 `~` 后调用 `navigate()`，`Esc` 取消；
+  `←` / `→` / `Home` / `End` 移动 `pathCursor`，`Backspace` / `Delete` 删除光标前 / 后字符；
+  `Tab` 由 `requestPathCompletion()` 异步补全，单一匹配补全完整路径，多匹配补全公共前缀并显示候选。
+- 搜索框和路径编辑框通过 `inputView()` 绘制光标 `▏`，内容超宽时水平裁剪并保证光标可见。
 - 滚动条是单列滑块：非活动 `⏐`，悬停/拖动 `┃`；拖动区域为最后两列。
 - 对话框和右键菜单是独立窗口，通过 `REPORT_MOUSE_POSITION` 处理悬停；
   修改它们的按钮/菜单项布局时，同步更新悬停命中逻辑。
@@ -288,7 +297,10 @@ cmake --build build
 3. 手动检查受影响功能：
    - 键盘导航、标签页切换/关闭、地址栏和面包屑
    - 文件选择、多选、排序、隐藏文件、侧边栏
-   - 搜索框：`/` / `Ctrl+F` / 鼠标点击聚焦、实时过滤、无结果提示、`Esc` 清除、刷新保留筛选、切换目录清除搜索
+   - 搜索框：`/` / `Ctrl+F` / 鼠标点击聚焦、实时过滤、无结果提示、`←` / `→` 光标移动与
+     按光标插入 / 删除、`Esc` 清除、刷新保留筛选、切换目录清除搜索
+   - 地址栏空白处点击输入路径：不清空且不全选当前路径、相对路径 / `~`、`Enter` 跳转、`Esc` 取消、
+     切换搜索框焦点、`←` / `→` / `Home` / `End` 移动光标、`Tab` 路径补全（单一匹配 / 公共前缀 / 无匹配）
    - 右键菜单、对话框、输入框
    - 鼠标点击、双击、滚轮、悬停、滚动条拖动
    - 窄终端和窗口 resize
