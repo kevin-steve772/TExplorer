@@ -8,3 +8,5 @@
 /TExplorer
 /filemgr
 *.o
+src/*.swp
+*.swp
