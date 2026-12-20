@@ -1,5 +1,12 @@
-![title](image/title.jpg)
-<h1 style="text-align:center">TExplorer</h1>
+<div align="center">
+    <img src="image/title.jpg" alt="Title"/>
+</div>
+<div align="center">
+    <img src="image/icon.jpg" alt="TExplorer Logo" width="100"/>
+</div>
+
+<h1 align="center">Texplorer</h1>
+<h5 align="center">文件资源管理器，在你的终端。</h5>
 
 TExplorer 是一个使用 C++17 编写的终端文件管理器，同时支持 Linux、macOS 和 Windows。界面与操作方式参考 Windows 资源管理器，支持键盘、鼠标、标签页、地址栏导航，
 以及英文、简体中文、繁体中文和梗体中文界面。
