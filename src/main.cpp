@@ -20,6 +20,7 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -351,6 +352,26 @@ static size_t nextUtf8Pos(const std::string& s, size_t pos) {
     while (pos < s.size() && ((unsigned char)s[pos] & 0xC0) == 0x80)
         ++pos;
     return pos;
+}
+
+static std::string fitLeftCols(const std::string& s, int w) {
+    if (w <= 0)
+        return "";
+    if (utf8Cols(s) <= w)
+        return fitCols(s, w);
+    std::string out = "…";
+    int used = 1;
+    size_t pos = s.size();
+    while (pos > 0) {
+        size_t prev = prevUtf8Pos(s, pos);
+        int cw = utf8Cols(s.substr(prev, pos - prev));
+        if (used + cw > w)
+            break;
+        used += cw;
+        pos = prev;
+    }
+    out += s.substr(pos);
+    return fitCols(out, w);
 }
 
 static std::string asciiLower(std::string s) {
@@ -1280,6 +1301,46 @@ private:
         bool sortAsc = true;
     };
 
+    struct PaneList {
+        const std::vector<Entry>* entries = nullptr;
+        const std::set<std::string>* selected = nullptr;
+        int cursor = 0;
+        int scroll = 0;
+        SortKey sortKey = SortKey::Name;
+        bool sortAsc = true;
+        bool loading = false;
+        bool focused = true;
+        bool hasSearch = false;
+    };
+
+    struct Columns {
+        int nameX = 0, nameW = 0;
+        int dateX = 0, dateW = 0;
+        int typeX = 0, typeW = 0;
+        int sizeX = 0, sizeW = 0;
+    };
+
+    enum class DropDir { Top, Bottom, Left, Right };
+
+    struct PaneState {
+        bool alive = true;
+        TabState tab;
+        std::vector<Entry> allEntries;
+        std::vector<Entry> entries;
+        bool loading = false;
+        Rect rect;
+        Rect closeRect;
+    };
+
+    struct PaneNode {
+        int pane = -1;
+        bool splitX = false;
+        int ratio = 50;
+        std::unique_ptr<PaneNode> first;
+        std::unique_ptr<PaneNode> second;
+        bool isLeaf() const { return pane >= 0; }
+    };
+
     struct MenuItem {
         Cmd cmd = CMD_NONE;
         std::string label;
@@ -1317,7 +1378,10 @@ private:
     std::string statusMessage;
     TaskManager taskManager;
     DirectoryLoader dirLoader;
+    DirectoryLoader rootLazyLoader;
     std::uint64_t dirGeneration = 0;
+    std::uint64_t rootLazyGeneration = 0;
+    bool rootLazyLoading = false;
     bool dirLoading = false;
     PathCompleter pathCompleter;
     std::uint64_t pathCompletionGeneration = 0;
@@ -1375,10 +1439,7 @@ private:
     int sidebarW = 0;
     int listX = 0, listW = 0;
     int headerY = 0, rowsTop = 0, rowsBottom = 0, visibleRows = 0;
-    int colNameX = 0, colNameW = 0;
-    int colDateX = 0, colDateW = 0;
-    int colTypeX = 0, colTypeW = 0;
-    int colSizeX = 0, colSizeW = 0;
+    Columns activeCols;
     Rect headerNameR, headerDateR, headerTypeR, headerSizeR;
     Rect taskButtonRect;
     Rect searchBoxRect;
@@ -1393,17 +1454,43 @@ private:
     std::vector<Rect> sidebarRects;
     std::vector<int> sidebarIndex;
 
+    std::unique_ptr<PaneNode> paneRoot;
+    std::vector<PaneState> panes;
+    int activePane = 0;
+    int paneCount = 1;
+    bool splitShown = false;
+    int tabDragId = -1;
+    int tabDragStartX = -1, tabDragStartY = -1;
+    bool tabDragMoved = false;
+    int addrX = 0, addrW = 0;
+
     void initState(const fs::path& start);
     void rebuildQuickItems();
     TabState snapshotTab() const;
-    void saveActiveTab();
     void loadTab(int idx);
     void switchTab(int idx);
     void newTab();
     void closeTab(int idx);
+    void loadTabState(const TabState& t);
+    void clearPaneInput();
+    void saveActivePane();
+    void loadPaneIntoActive(int id);
+    void activatePane(int id);
+    void openSplitFromTab(int tabId, int targetPane, DropDir dir);
+    void closePane(int id);
+    const TabState& paneTab(int id) const;
+    int paneAt(int x, int y) const;
+    DropDir dropDirFor(const Rect& r, int x, int y) const;
+    bool splitPaneLeaf(PaneNode* n, int target, int newId, DropDir dir);
+    bool removePaneLeaf(std::unique_ptr<PaneNode>& n, int id, int& candidate);
+    int firstLeafId(const PaneNode* n) const;
+    void layoutPaneTree(PaneNode* n, int x, int y, int w, int h);
+    Columns makeColumns(int listX, int listW) const;
+    PaneList activePaneList();
     void computeLayout();
     int hoverSignature(int x, int y) const;
     bool mouseHover() const { return mouseValid && !scrollbarDragging; }
+    int activeScrollbarX() const;
     void draw();
     void drawTabs();
     void drawAddress();
@@ -1411,11 +1498,21 @@ private:
     void drawSidebar();
     void drawList();
     void drawScrollbar();
+    void drawPaneList(const PaneList& st, int headerY, int rowsTop, int rowsBottom,
+                      int visibleRows, int listX, int listW, const Columns& cols,
+                      bool recordHitRects);
+    void drawPaneScrollbar(const PaneList& st, int rowsTop, int rowsBottom,
+                           int visibleRows, int scrollX, bool interactive);
+    void drawInactiveAddress(int x, int y, int w, const TabState& st);
+    void drawSplitClose();
+    void drawDropPreview();
+    void drawDragHint();
     void scrollToMouse(int y);
     void drawStatus();
 
     void refresh(bool fallbackToCwd = false);
     bool pollDirectory();
+    void requestRootCacheLoad();
     void sortEntries();
     void applySearchFilter(bool selectFirst = false);
     void clearSearch();
@@ -1662,6 +1759,7 @@ void App::run() {
     initState(startPath);
     tabs.push_back(snapshotTab());
     activeTab = 0;
+    panes[0].tab = tabs[0];
     draw();
 
     bool running = true;
@@ -1725,6 +1823,15 @@ void App::initState(const fs::path& start) {
     searchActive = false;
     searchBuf.clear();
 
+    panes.clear();
+    panes.emplace_back();
+    panes[0].tab = snapshotTab();
+    paneRoot = std::make_unique<PaneNode>();
+    paneRoot->pane = 0;
+    activePane = 0;
+    paneCount = 1;
+    splitShown = false;
+
     fs::path trashBase = plat::trashBaseDir();
     trashFiles = trashBase / "files";
     trashInfo = trashBase / "info";
@@ -1746,24 +1853,8 @@ void App::rebuildQuickItems() {
     quickItems.push_back({ICON_TRASH, i18n::tr(i18n::Key::Trash), normPath(trashFiles)});
 }
 
-void App::computeLayout() {
-    int W = COLS;
-    int H = LINES;
-    toolbarY = 0;
-    addrY = 1;
-    contentTop = 2;
-    statusY = H - 1;
-    contentBottom = H - 2;
-
-    sidebarW = (showSidebar && W >= 72) ? 26 : 0;
-    listX = sidebarW ? sidebarW + 1 : 0;
-    listW = W - listX;
-
-    headerY = contentTop;
-    rowsTop = contentTop + 1;
-    rowsBottom = contentBottom;
-    visibleRows = std::max(0, rowsBottom - rowsTop + 1);
-
+App::Columns App::makeColumns(int listX, int listW) const {
+    Columns c;
     int wSize = listW >= 34 ? 10 : 0;
     int wDate = listW >= 50 ? 17 : 0;
     int wType = listW >= 64 ? 22 : 0;
@@ -1780,27 +1871,112 @@ void App::computeLayout() {
     int nameW = listW - wSize - wDate - wType;
     if (nameW < 0)
         nameW = 0;
-    colNameX = listX;
-    colNameW = nameW;
-    colDateX = colNameX + nameW;
-    colDateW = wDate;
-    colTypeX = colDateX + wDate;
-    colTypeW = wType;
-    colSizeX = colTypeX + wType;
-    colSizeW = wSize;
+    c.nameX = listX;
+    c.nameW = nameW;
+    c.dateX = c.nameX + nameW;
+    c.dateW = wDate;
+    c.typeX = c.dateX + wDate;
+    c.typeW = wType;
+    c.sizeX = c.typeX + wType;
+    c.sizeW = wSize;
+    return c;
+}
 
-    headerNameR = Rect{headerY, colNameX, 1, colNameW};
-    headerDateR = Rect{headerY, colDateX, 1, colDateW};
-    headerTypeR = Rect{headerY, colTypeX, 1, colTypeW};
-    headerSizeR = Rect{headerY, colSizeX, 1, colSizeW};
+void App::layoutPaneTree(PaneNode* n, int x, int y, int w, int h) {
+    if (!n)
+        return;
+    if (n->isLeaf()) {
+        if (n->pane < 0 || n->pane >= (int)panes.size())
+            return;
+        PaneState& p = panes[n->pane];
+        p.rect = Rect{y, x, h, w};
+        if (n->pane != 0 && w > 0 && h > 0) {
+            int cw = std::min(3, w);
+            p.closeRect = Rect{y, x + w - cw, 1, cw};
+        } else {
+            p.closeRect = Rect{};
+        }
+        return;
+    }
+    if (n->splitX) {
+        int w1 = w > 1 ? std::clamp((int)std::lround(w * n->ratio / 100.0), 1, w - 1) : w;
+        layoutPaneTree(n->first.get(), x, y, w1, h);
+        layoutPaneTree(n->second.get(), x + w1, y, std::max(0, w - w1), h);
+    } else {
+        int h1 = h > 1 ? std::clamp((int)std::lround(h * n->ratio / 100.0), 1, h - 1) : h;
+        layoutPaneTree(n->first.get(), x, y, w, h1);
+        layoutPaneTree(n->second.get(), x, y + h1, w, std::max(0, h - h1));
+    }
+}
+
+int App::paneAt(int x, int y) const {
+    for (int i = 0; i < (int)panes.size(); ++i) {
+        if (panes[i].alive && panes[i].rect.h > 0 && panes[i].rect.w > 0 &&
+            panes[i].rect.contains(y, x))
+            return i;
+    }
+    return -1;
+}
+
+App::DropDir App::dropDirFor(const Rect& r, int x, int y) const {
+    double halfW = std::max(1.0, r.w / 2.0);
+    double halfH = std::max(1.0, r.h / 2.0);
+    double nx = (x - (r.x + r.w / 2.0)) / halfW;
+    double ny = (y - (r.y + r.h / 2.0)) / halfH;
+    if (std::abs(nx) < 0.25 && std::abs(ny) < 0.25)
+        return DropDir::Bottom;
+    if (std::abs(nx) >= std::abs(ny))
+        return nx < 0 ? DropDir::Left : DropDir::Right;
+    return ny < 0 ? DropDir::Top : DropDir::Bottom;
+}
+
+int App::activeScrollbarX() const {
+    return listX + std::max(0, listW - 2);
+}
+
+void App::computeLayout() {
+    int W = COLS;
+    int H = LINES;
+    toolbarY = 0;
+    statusY = H - 1;
+    contentTop = 2;
+    contentBottom = H - 2;
+    splitShown = paneCount > 1 && paneRoot != nullptr;
+
+    int paneTop = 1;
+    int paneH = std::max(0, contentBottom - paneTop + 1);
+    if (paneRoot)
+        layoutPaneTree(paneRoot.get(), 0, paneTop, W, paneH);
+
+    Rect ar{1, 0, paneH, W};
+    if (activePane >= 0 && activePane < (int)panes.size() &&
+        panes[activePane].alive && panes[activePane].rect.h > 0)
+        ar = panes[activePane].rect;
+
+    sidebarW = (!splitShown && showSidebar && W >= 72) ? 26 : 0;
+    addrX = ar.x;
+    addrY = ar.y;
+    headerY = ar.y + 1;
+    rowsTop = ar.y + 2;
+    rowsBottom = ar.y + std::max(0, ar.h - 1);
+    visibleRows = std::max(0, rowsBottom - rowsTop + 1);
+    addrW = std::max(0, ar.w - (activePane != 0 ? 3 : 0));
+
+    listX = sidebarW ? sidebarW + 1 : ar.x;
+    listW = sidebarW ? W - listX : ar.w;
+    activeCols = makeColumns(listX, listW);
+    headerNameR = Rect{headerY, activeCols.nameX, 1, activeCols.nameW};
+    headerDateR = Rect{headerY, activeCols.dateX, 1, activeCols.dateW};
+    headerTypeR = Rect{headerY, activeCols.typeX, 1, activeCols.typeW};
+    headerSizeR = Rect{headerY, activeCols.sizeX, 1, activeCols.sizeW};
 
     searchBoxRect = Rect{};
-    if (W >= 40) {
-        int sw = std::clamp(W / 5, 10, 24);
-        int maxSw = W - 13 - 1 - 8;
+    if (addrW >= 40) {
+        int sw = std::clamp(addrW / 5, 10, 24);
+        int maxSw = addrW - 13 - 1 - 8;
         if (maxSw >= 8) {
             sw = std::min(sw, maxSw);
-            searchBoxRect = Rect{addrY, W - 1 - sw, 1, sw};
+            searchBoxRect = Rect{addrY, addrX + addrW - 1 - sw, 1, sw};
         }
     }
 
@@ -1812,6 +1988,11 @@ void App::computeLayout() {
 int App::hoverSignature(int x, int y) const {
     if (closeAppRect.contains(y, x))
         return 1;
+    for (int id = 1; id < (int)panes.size(); ++id) {
+        if (panes[id].alive && panes[id].closeRect.w > 0 &&
+            panes[id].closeRect.contains(y, x))
+            return 95000 + id;
+    }
     if (taskButtonRect.contains(y, x))
         return 90000;
     if (y == toolbarY) {
@@ -1850,14 +2031,13 @@ int App::hoverSignature(int x, int y) const {
     for (size_t i = 0; i < sidebarRects.size(); ++i)
         if (sidebarRects[i].contains(y, x))
             return 80000 + (int)i;
-    if (y >= rowsTop && y <= rowsBottom) {
-        if (scrollbarVisible && x >= COLS - 2)
+    if (y >= rowsTop && y <= rowsBottom &&
+        x >= listX && x < listX + listW) {
+        if (scrollbarVisible && x >= activeScrollbarX())
             return 60000;
-        if (x >= listX && x < listX + listW) {
-            int idx = scroll + (y - rowsTop);
-            if (idx >= 0 && idx < (int)entries.size())
-                return 70000 + idx;
-        }
+        int idx = scroll + (y - rowsTop);
+        if (idx >= 0 && idx < (int)entries.size())
+            return 70000 + idx;
     }
     return 0;
 }
@@ -1874,11 +2054,50 @@ void App::draw() {
     }
 
     drawTabs();
-    drawAddress();
-    drawSidebar();
-    drawList();
-    drawScrollbar();
+    if (!splitShown) {
+        drawAddress();
+        drawSidebar();
+        drawList();
+        drawScrollbar();
+    } else {
+        sidebarRects.clear();
+        sidebarIndex.clear();
+        for (int id = 0; id < (int)panes.size(); ++id) {
+            if (!panes[id].alive || id == activePane)
+                continue;
+            Rect r = panes[id].rect;
+            if (r.w <= 0 || r.h <= 0)
+                continue;
+            const TabState& ts = paneTab(id);
+            int aw = std::max(0, r.w - (id != 0 ? 3 : 0));
+            drawInactiveAddress(r.x, r.y, aw, ts);
+            PaneList st;
+            st.entries = &panes[id].entries;
+            st.selected = &ts.selected;
+            st.cursor = ts.cursor;
+            st.scroll = ts.scroll;
+            st.sortKey = ts.sortKey;
+            st.sortAsc = ts.sortAsc;
+            st.loading = panes[id].loading;
+            st.focused = false;
+            st.hasSearch = false;
+            int hY = r.y + 1;
+            int rTop = r.y + 2;
+            int rBot = r.y + std::max(0, r.h - 1);
+            int vis = std::max(0, rBot - rTop + 1);
+            Columns cols = makeColumns(r.x, r.w);
+            drawPaneList(st, hY, rTop, rBot, vis, r.x, r.w, cols, false);
+            drawPaneScrollbar(st, rTop, rBot, vis,
+                              r.x + std::max(0, r.w - 1), false);
+        }
+        drawAddress();
+        drawList();
+        drawScrollbar();
+    }
+    drawSplitClose();
+    drawDropPreview();
     drawStatus();
+    drawDragHint();
 
     wrefresh(stdscr);
 }
@@ -1897,16 +2116,7 @@ App::TabState App::snapshotTab() const {
     return t;
 }
 
-void App::saveActiveTab() {
-    if (activeTab >= 0 && activeTab < (int)tabs.size())
-        tabs[activeTab] = snapshotTab();
-}
-
-void App::loadTab(int idx) {
-    if (idx < 0 || idx >= (int)tabs.size())
-        return;
-    activeTab = idx;
-    const TabState& t = tabs[idx];
+void App::loadTabState(const TabState& t) {
     current = t.current;
     history = t.history;
     histPos = t.histPos;
@@ -1916,27 +2126,294 @@ void App::loadTab(int idx) {
     anchor = t.anchor;
     sortKey = t.sortKey;
     sortAsc = t.sortAsc;
-    allEntries.clear();
-    entries.clear();
+}
+
+void App::clearPaneInput() {
     pendingSelectName.clear();
     searchQuery.clear();
     searchEditing = false;
     searchCursor = 0;
     searchActive = false;
     searchBuf.clear();
+    pathEditing = false;
+    pathInput.clear();
+    pathCursor = 0;
     statusMessage.clear();
+}
+
+const App::TabState& App::paneTab(int id) const {
+    if (id == 0 && activeTab >= 0 && activeTab < (int)tabs.size())
+        return tabs[activeTab];
+    return panes[id].tab;
+}
+
+void App::saveActivePane() {
+    if (activePane < 0 || activePane >= (int)panes.size() ||
+        !panes[activePane].alive)
+        return;
+    PaneState& p = panes[activePane];
+    p.tab = snapshotTab();
+    p.allEntries = allEntries;
+    p.entries = entries;
+    p.loading = dirLoading;
+    if (activePane == 0 && activeTab >= 0 && activeTab < (int)tabs.size())
+        tabs[activeTab] = p.tab;
+}
+
+void App::loadPaneIntoActive(int id) {
+    if (id < 0 || id >= (int)panes.size() || !panes[id].alive)
+        return;
+    PaneState& p = panes[id];
+    if (id == 0 && activeTab >= 0 && activeTab < (int)tabs.size())
+        loadTabState(tabs[activeTab]);
+    else
+        loadTabState(p.tab);
+    allEntries = p.allEntries;
+    entries = p.entries;
+    dirLoading = false;
+    clearPaneInput();
+    refresh();
+}
+
+void App::activatePane(int id) {
+    if (id == activePane || id < 0 || id >= (int)panes.size() ||
+        !panes[id].alive)
+        return;
+    int oldPane = activePane;
+    saveActivePane();
+    if (oldPane == 0) {
+        if (panes[0].loading)
+            requestRootCacheLoad();
+    } else if (panes[oldPane].loading) {
+        panes[oldPane].loading = false;
+    }
+    activePane = id;
+    loadPaneIntoActive(id);
+}
+
+int App::firstLeafId(const PaneNode* n) const {
+    if (!n)
+        return -1;
+    if (n->isLeaf())
+        return n->pane;
+    int id = firstLeafId(n->first.get());
+    if (id >= 0)
+        return id;
+    return firstLeafId(n->second.get());
+}
+
+bool App::splitPaneLeaf(PaneNode* n, int target, int newId, DropDir dir) {
+    if (!n)
+        return false;
+    if (n->isLeaf()) {
+        if (n->pane != target)
+            return false;
+        int oldId = n->pane;
+        auto oldLeaf = std::make_unique<PaneNode>();
+        oldLeaf->pane = oldId;
+        auto newLeaf = std::make_unique<PaneNode>();
+        newLeaf->pane = newId;
+        n->pane = -1;
+        n->splitX = (dir == DropDir::Left || dir == DropDir::Right);
+        n->ratio = 50;
+        if (dir == DropDir::Left) {
+            n->first = std::move(newLeaf);
+            n->second = std::move(oldLeaf);
+        } else if (dir == DropDir::Right) {
+            n->first = std::move(oldLeaf);
+            n->second = std::move(newLeaf);
+        } else if (dir == DropDir::Top) {
+            n->first = std::move(newLeaf);
+            n->second = std::move(oldLeaf);
+        } else {
+            n->first = std::move(oldLeaf);
+            n->second = std::move(newLeaf);
+        }
+        return true;
+    }
+    if (splitPaneLeaf(n->first.get(), target, newId, dir))
+        return true;
+    return splitPaneLeaf(n->second.get(), target, newId, dir);
+}
+
+bool App::removePaneLeaf(std::unique_ptr<PaneNode>& n, int id, int& candidate) {
+    if (!n)
+        return false;
+    if (n->isLeaf()) {
+        if (n->pane == id) {
+            n.reset();
+            candidate = -1;
+            return true;
+        }
+        return false;
+    }
+    if (removePaneLeaf(n->first, id, candidate)) {
+        if (!n->first) {
+            if (n->second) {
+                candidate = firstLeafId(n->second.get());
+                n = std::move(n->second);
+            } else {
+                n.reset();
+            }
+        }
+        return true;
+    }
+    if (removePaneLeaf(n->second, id, candidate)) {
+        if (!n->second) {
+            if (n->first) {
+                candidate = firstLeafId(n->first.get());
+                n = std::move(n->first);
+            } else {
+                n.reset();
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+void App::openSplitFromTab(int tabId, int targetPane, DropDir dir) {
+    if (!paneRoot || tabId < 0 || tabId >= (int)tabs.size() ||
+        targetPane < 0 || targetPane >= (int)panes.size() ||
+        !panes[targetPane].alive)
+        return;
+
+    saveActivePane();
+    int rootTabBefore = activeTab;
+    bool rootWasActive = (activePane == 0);
+    TabState source = tabs[tabId];
+
+    int newId = (int)panes.size();
+    panes.emplace_back();
+    panes[newId].alive = true;
+    panes[newId].tab = source;
+    panes[newId].loading = true;
+    if (!splitPaneLeaf(paneRoot.get(), targetPane, newId, dir)) {
+        panes.pop_back();
+        return;
+    }
+    paneCount++;
+
+    tabs.erase(tabs.begin() + tabId);
+    if (tabs.empty()) {
+        activeTab = -1;
+    } else if (tabId < rootTabBefore) {
+        activeTab = rootTabBefore - 1;
+    } else if (tabId == rootTabBefore) {
+        activeTab = std::min(tabId, (int)tabs.size() - 1);
+    } else {
+        activeTab = rootTabBefore;
+    }
+    bool rootTabRemoved = (tabId == rootTabBefore);
+
+    if (rootWasActive) {
+        if (rootTabRemoved && activeTab >= 0 && activeTab < (int)tabs.size()) {
+            loadTabState(tabs[activeTab]);
+            allEntries.clear();
+            entries.clear();
+            dirLoading = false;
+            clearPaneInput();
+        }
+        panes[0].tab = snapshotTab();
+        panes[0].allEntries = allEntries;
+        panes[0].entries = entries;
+        panes[0].loading = dirLoading;
+        if (activeTab >= 0 && activeTab < (int)tabs.size())
+            tabs[activeTab] = snapshotTab();
+        if (rootTabRemoved) {
+            if (activeTab >= 0 && activeTab < (int)tabs.size()) {
+                panes[0].allEntries.clear();
+                panes[0].entries.clear();
+                requestRootCacheLoad();
+            } else {
+                panes[0].loading = false;
+            }
+        } else if (panes[0].loading) {
+            requestRootCacheLoad();
+        }
+    } else if (rootTabRemoved) {
+        if (activeTab >= 0 && activeTab < (int)tabs.size()) {
+            panes[0].tab = tabs[activeTab];
+            panes[0].allEntries.clear();
+            panes[0].entries.clear();
+            requestRootCacheLoad();
+        } else {
+            panes[0].tab = snapshotTab();
+            panes[0].allEntries = allEntries;
+            panes[0].entries = entries;
+            panes[0].loading = false;
+        }
+    }
+
+    activePane = newId;
+    loadTabState(source);
+    allEntries.clear();
+    entries.clear();
+    clearPaneInput();
+    dirLoading = false;
+    refresh();
+    setStatus(i18n::tr(i18n::Key::SplitOpenedStatus));
+}
+
+void App::closePane(int id) {
+    if (!paneRoot || id <= 0 || id >= (int)panes.size() || !panes[id].alive)
+        return;
+    bool wasActive = (activePane == id);
+    int candidate = -1;
+    removePaneLeaf(paneRoot, id, candidate);
+    panes[id].alive = false;
+    panes[id].allEntries.clear();
+    panes[id].entries.clear();
+    panes[id].rect = Rect{};
+    panes[id].closeRect = Rect{};
+    paneCount = std::max(1, paneCount - 1);
+    if (wasActive) {
+        if (candidate < 0 || candidate >= (int)panes.size() ||
+            !panes[candidate].alive)
+            candidate = firstLeafId(paneRoot.get());
+        if (candidate < 0)
+            candidate = 0;
+        activePane = candidate;
+        loadPaneIntoActive(candidate);
+    }
+    setStatus(i18n::tr(i18n::Key::SplitClosedStatus));
+}
+
+void App::loadTab(int idx) {
+    if (idx < 0 || idx >= (int)tabs.size())
+        return;
+    activeTab = idx;
+    activePane = 0;
+    loadTabState(tabs[idx]);
+    allEntries.clear();
+    entries.clear();
+    clearPaneInput();
+    dirLoading = false;
+    panes[0].tab = tabs[idx];
+    panes[0].allEntries.clear();
+    panes[0].entries.clear();
+    panes[0].loading = true;
     refresh();
 }
 
 void App::switchTab(int idx) {
-    if (idx < 0 || idx >= (int)tabs.size() || idx == activeTab)
+    if (idx < 0 || idx >= (int)tabs.size())
         return;
-    saveActiveTab();
+    if (activePane != 0) {
+        activatePane(0);
+        if (idx == activeTab)
+            return;
+    }
+    if (idx == activeTab)
+        return;
+    saveActivePane();
     loadTab(idx);
 }
 
 void App::newTab() {
-    saveActiveTab();
+    if (activePane != 0)
+        activatePane(0);
+    saveActivePane();
     TabState t;
     t.current = current;
     t.history.push_back(current);
@@ -1948,9 +2425,11 @@ void App::newTab() {
 }
 
 void App::closeTab(int idx) {
+    if (activePane != 0)
+        activatePane(0);
     if (idx < 0 || idx >= (int)tabs.size())
         return;
-    saveActiveTab();
+    saveActivePane();
     bool wasActive = (idx == activeTab);
     tabs.erase(tabs.begin() + idx);
     if (tabs.empty()) {
@@ -1961,8 +2440,16 @@ void App::closeTab(int idx) {
         --activeTab;
     else if (idx == activeTab)
         activeTab = std::min(idx, (int)tabs.size() - 1);
-    if (wasActive || activeTab >= (int)tabs.size())
+    if (wasActive) {
         loadTab(activeTab);
+    } else {
+        panes[0].tab = snapshotTab();
+        panes[0].allEntries = allEntries;
+        panes[0].entries = entries;
+        panes[0].loading = dirLoading;
+        if (activeTab >= 0 && activeTab < (int)tabs.size())
+            tabs[activeTab] = snapshotTab();
+    }
     setStatus(i18n::tr(i18n::Key::CloseTabStatus));
 }
 
@@ -1980,7 +2467,7 @@ void App::drawTabs() {
     std::vector<std::string> labels;
     std::vector<int> widths;
     for (size_t i = 0; i < tabs.size(); ++i) {
-        fs::path p = (i == (size_t)activeTab) ? current : tabs[i].current;
+        fs::path p = (activePane == 0 && (int)i == activeTab) ? current : tabs[i].current;
         std::string name = displayName(p);
         name = utf8Clip(sanitize(name), 20);
         std::string lab = " " + name + " ";
@@ -1988,18 +2475,21 @@ void App::drawTabs() {
         widths.push_back(utf8Cols(lab) + 2);
     }
 
-    int first = activeTab;
-    if (first < 0)
-        first = 0;
-    if (first >= (int)tabs.size())
-        first = (int)tabs.size() - 1;
-    int used = widths[first];
-    while (first > 0) {
-        int add = widths[first - 1] + 1;
-        if (used + add > limit)
-            break;
-        used += add;
-        --first;
+    int first = 0;
+    if (!tabs.empty()) {
+        first = activeTab;
+        if (first < 0)
+            first = 0;
+        if (first >= (int)tabs.size())
+            first = (int)tabs.size() - 1;
+        int used = widths[first];
+        while (first > 0) {
+            int add = widths[first - 1] + 1;
+            if (used + add > limit)
+                break;
+            used += add;
+            --first;
+        }
     }
 
     int x = 0;
@@ -2038,8 +2528,9 @@ void App::drawTabs() {
 }
 
 void App::drawAddress() {
-    wput(stdscr, addrY, 0, COLS, "", attrChrome);
-    int rightLimit = searchBoxRect.w > 0 ? searchBoxRect.x - 1 : COLS - 1;
+    wput(stdscr, addrY, addrX, addrW, "", attrChrome);
+    int rightLimit = searchBoxRect.w > 0 ? searchBoxRect.x - 1
+                                         : addrX + addrW - 1;
 
     toolbarButtons.clear();
     struct Def {
@@ -2052,7 +2543,7 @@ void App::drawAddress() {
         {2, "›", histPos + 1 < (int)history.size()},
         {3, "↑", current != current.root_path()},
     };
-    int x = 1;
+    int x = addrX + 1;
     for (const auto& d : defs) {
         std::string label = std::string(" ") + d.label + " ";
         int w = utf8Cols(label);
@@ -2243,81 +2734,121 @@ void App::drawSidebar() {
         mvaddch(yy, sidebarW, ACS_VLINE | A_DIM);
 }
 
+App::PaneList App::activePaneList() {
+    PaneList st;
+    st.entries = &entries;
+    st.selected = &selected;
+    st.cursor = cursor;
+    st.scroll = scroll;
+    st.sortKey = sortKey;
+    st.sortAsc = sortAsc;
+    st.loading = dirLoading;
+    st.focused = true;
+    st.hasSearch = !searchQuery.empty();
+    return st;
+}
+
 void App::drawList() {
+    PaneList st = activePaneList();
+    drawPaneList(st, headerY, rowsTop, rowsBottom, visibleRows, listX, listW,
+                 activeCols, true);
+}
+
+void App::drawPaneList(const PaneList& st, int headerY, int rowsTop, int rowsBottom,
+                       int visibleRows, int listX, int listW, const Columns& cols,
+                       bool recordHitRects) {
+    const std::vector<Entry>& ents = *st.entries;
+    const std::set<std::string>& selSet = *st.selected;
     wput(stdscr, headerY, listX, listW, "", attrChrome);
     auto mark = [&](SortKey k) -> std::string {
-        if (sortKey != k)
+        if (st.sortKey != k)
             return "";
-        return sortAsc ? " ↑" : " ↓";
+        return st.sortAsc ? " ↑" : " ↓";
     };
-    bool hovName = mouseHover() && headerNameR.contains(mouseY, mouseX);
-    bool hovDate = mouseHover() && headerDateR.contains(mouseY, mouseX);
-    bool hovType = mouseHover() && headerTypeR.contains(mouseY, mouseX);
-    bool hovSize = mouseHover() && headerSizeR.contains(mouseY, mouseX);
-    if (colNameW > 0) {
+    Rect hName{headerY, cols.nameX, 1, cols.nameW};
+    Rect hDate{headerY, cols.dateX, 1, cols.dateW};
+    Rect hType{headerY, cols.typeX, 1, cols.typeW};
+    Rect hSize{headerY, cols.sizeX, 1, cols.sizeW};
+    bool hovActive = st.focused && mouseHover();
+    bool hovName = hovActive && hName.contains(mouseY, mouseX);
+    bool hovDate = hovActive && hDate.contains(mouseY, mouseX);
+    bool hovType = hovActive && hType.contains(mouseY, mouseX);
+    bool hovSize = hovActive && hSize.contains(mouseY, mouseX);
+    if (recordHitRects) {
+        headerNameR = hName;
+        headerDateR = hDate;
+        headerTypeR = hType;
+        headerSizeR = hSize;
+    }
+    if (cols.nameW > 0) {
         if (hovName)
-            wput(stdscr, headerY, colNameX, colNameW, "", attrHover);
-        wput(stdscr, headerY, colNameX, colNameW,
+            wput(stdscr, headerY, cols.nameX, cols.nameW, "", attrHover);
+        wput(stdscr, headerY, cols.nameX, cols.nameW,
              i18n::tr(i18n::Key::ColName) + mark(SortKey::Name),
              hovName ? (attrHover | A_BOLD) : (attrChrome | A_BOLD));
     }
-    if (colDateW > 0) {
+    if (cols.dateW > 0) {
         if (hovDate)
-            wput(stdscr, headerY, colDateX, colDateW, "", attrHover);
-        wput(stdscr, headerY, colDateX, colDateW,
+            wput(stdscr, headerY, cols.dateX, cols.dateW, "", attrHover);
+        wput(stdscr, headerY, cols.dateX, cols.dateW,
              i18n::tr(i18n::Key::ColDate) + mark(SortKey::Date),
              hovDate ? (attrHover | A_BOLD) : (attrChrome | A_BOLD));
     }
-    if (colTypeW > 0) {
+    if (cols.typeW > 0) {
         if (hovType)
-            wput(stdscr, headerY, colTypeX, colTypeW, "", attrHover);
-        wput(stdscr, headerY, colTypeX, colTypeW,
+            wput(stdscr, headerY, cols.typeX, cols.typeW, "", attrHover);
+        wput(stdscr, headerY, cols.typeX, cols.typeW,
              i18n::tr(i18n::Key::ColType) + mark(SortKey::Type),
              hovType ? (attrHover | A_BOLD) : (attrChrome | A_BOLD));
     }
-    if (colSizeW > 0) {
+    if (cols.sizeW > 0) {
         if (hovSize)
-            wput(stdscr, headerY, colSizeX, colSizeW, "", attrHover);
-        wput(stdscr, headerY, colSizeX, colSizeW,
-             fitRight(i18n::tr(i18n::Key::ColSize) + mark(SortKey::Size), colSizeW - 1),
+            wput(stdscr, headerY, cols.sizeX, cols.sizeW, "", attrHover);
+        wput(stdscr, headerY, cols.sizeX, cols.sizeW,
+             fitRight(i18n::tr(i18n::Key::ColSize) + mark(SortKey::Size),
+                      cols.sizeW - 1),
              hovSize ? (attrHover | A_BOLD) : (attrChrome | A_BOLD));
     }
 
     if (visibleRows <= 0)
         return;
 
-    if (entries.empty()) {
-        i18n::Key key = dirLoading ? i18n::Key::LoadingDirectory
-                                   : (!searchQuery.empty()
-                                          ? i18n::Key::NoSearchResults
-                                          : i18n::Key::EmptyFolder);
+    if (ents.empty()) {
+        i18n::Key key = st.loading ? i18n::Key::LoadingDirectory
+                                   : (st.hasSearch ? i18n::Key::NoSearchResults
+                                                   : i18n::Key::EmptyFolder);
         std::string msg = i18n::tr(key);
         wput(stdscr, rowsTop, listX, listW, centerCols(msg, listW), A_DIM);
         return;
     }
 
-    bool scrollable = visibleRows > 0 && (int)entries.size() > visibleRows;
+    bool scrollable = visibleRows > 0 && (int)ents.size() > visibleRows;
+    int sbLeft = listX + std::max(0, listW - 2);
     int hoverIdx = -1;
-    if (mouseHover() && mouseY >= rowsTop && mouseY <= rowsBottom &&
+    if (st.focused && mouseHover() && mouseY >= rowsTop && mouseY <= rowsBottom &&
         mouseX >= listX && mouseX < listX + listW &&
-        !(scrollable && mouseX >= COLS - 2)) {
-        int idx = scroll + (mouseY - rowsTop);
-        if (idx >= 0 && idx < (int)entries.size())
+        !(scrollable && mouseX >= sbLeft)) {
+        int idx = st.scroll + (mouseY - rowsTop);
+        if (idx >= 0 && idx < (int)ents.size())
             hoverIdx = idx;
     }
 
     for (int r = 0; r < visibleRows; ++r) {
-        int i = scroll + r;
+        int i = st.scroll + r;
         int y = rowsTop + r;
-        if (i >= (int)entries.size())
+        if (i >= (int)ents.size())
             break;
-        const Entry& e = entries[i];
-        bool sel = selected.count(e.name) > 0;
-        bool cur = (i == cursor);
+        const Entry& e = ents[i];
+        bool sel = selSet.count(e.name) > 0;
+        bool cur = (i == st.cursor);
         bool highlight = sel || cur;
         bool hovered = (i == hoverIdx);
-        chtype base = highlight ? (hovered ? attrSelHover : attrSel)
+        chtype base;
+        if (st.focused)
+            base = highlight ? (hovered ? attrSelHover : attrSel)
                              : (hovered ? attrHover : 0);
+        else
+            base = highlight ? attrChrome : 0;
         if (hovered)
             wput(stdscr, y, listX, listW, "", base);
         chtype nameAttr = base;
@@ -2327,14 +2858,15 @@ void App::drawList() {
 
         std::string icon = e.isLink ? ICON_LINK : (e.isDir ? ICON_DIR : ICON_FILE);
         std::string nameText = icon + " " + sanitize(e.name);
-        wput(stdscr, y, colNameX, colNameW, nameText, nameAttr);
-        if (colDateW > 0)
-            wput(stdscr, y, colDateX, colDateW, formatTime(e.mtime), metaAttr);
-        if (colTypeW > 0)
-            wput(stdscr, y, colTypeX, colTypeW, e.type, metaAttr);
-        if (colSizeW > 0) {
+        wput(stdscr, y, cols.nameX, cols.nameW, nameText, nameAttr);
+        if (cols.dateW > 0)
+            wput(stdscr, y, cols.dateX, cols.dateW, formatTime(e.mtime), metaAttr);
+        if (cols.typeW > 0)
+            wput(stdscr, y, cols.typeX, cols.typeW, e.type, metaAttr);
+        if (cols.sizeW > 0) {
             std::string sizeText = e.isDir ? "<DIR>" : humanSize(e.size);
-            wput(stdscr, y, colSizeX, colSizeW, fitRight(sizeText, colSizeW - 1), metaAttr);
+            wput(stdscr, y, cols.sizeX, cols.sizeW,
+                 fitRight(sizeText, cols.sizeW - 1), metaAttr);
         }
     }
 }
@@ -2357,21 +2889,27 @@ void App::scrollToMouse(int y) {
     scroll = std::clamp(scroll, 0, maxScroll);
 }
 
-void App::drawScrollbar() {
-    scrollThumbRect = scrollTrackRect = Rect{};
-    int total = (int)entries.size();
+void App::drawPaneScrollbar(const PaneList& st, int rowsTop, int rowsBottom,
+                            int visibleRows, int scrollX, bool interactive) {
+    (void)rowsBottom;
+    if (interactive)
+        scrollThumbRect = scrollTrackRect = Rect{};
+    int total = st.entries ? (int)st.entries->size() : 0;
     if (visibleRows <= 0 || total <= visibleRows) {
-        scrollbarVisible = false;
-        scrollbarHover = false;
-        scrollbarDragging = false;
+        if (interactive) {
+            scrollbarVisible = false;
+            scrollbarHover = false;
+            scrollbarDragging = false;
+        }
         return;
     }
-    scrollbarVisible = true;
+    if (interactive)
+        scrollbarVisible = true;
 
     int trackTop = rowsTop;
     int trackH = visibleRows;
-    bool active = scrollbarHover || scrollbarDragging;
-    int x0 = COLS - 1;
+    bool active = interactive && (scrollbarHover || scrollbarDragging);
+    int x0 = scrollX;
 
     int thumbH = (int)((long long)trackH * visibleRows / total);
     if (thumbH < 1)
@@ -2381,7 +2919,7 @@ void App::drawScrollbar() {
     int maxScroll = total - visibleRows;
     if (maxScroll < 1)
         maxScroll = 1;
-    int pos = std::clamp(scroll, 0, maxScroll);
+    int pos = std::clamp(st.scroll, 0, maxScroll);
     int thumbTop = trackTop;
     if (trackH > thumbH)
         thumbTop += (int)((long long)(trackH - thumbH) * pos / maxScroll);
@@ -2389,8 +2927,88 @@ void App::drawScrollbar() {
     chtype thumbAttr = active ? (attrHover | A_BOLD) : (attrChrome | A_BOLD);
     for (int y = thumbTop; y < thumbTop + thumbH; ++y)
         wput(stdscr, y, x0, 1, active ? "┃" : "⏐", thumbAttr);
-    scrollThumbRect = Rect{thumbTop, x0, thumbH, 1};
-    scrollTrackRect = Rect{trackTop, x0, trackH, 1};
+    if (interactive) {
+        scrollThumbRect = Rect{thumbTop, x0, thumbH, 1};
+        scrollTrackRect = Rect{trackTop, x0, trackH, 1};
+    }
+}
+
+void App::drawScrollbar() {
+    PaneList st = activePaneList();
+    drawPaneScrollbar(st, rowsTop, rowsBottom, visibleRows,
+                      listX + std::max(0, listW - 1), true);
+}
+
+void App::drawInactiveAddress(int x, int y, int w, const TabState& st) {
+    if (w <= 0)
+        return;
+    wput(stdscr, y, x, w, "", attrChrome);
+    std::string path = sanitize(plat::pathToUtf8(st.current));
+    wput(stdscr, y, x, w, fitLeftCols("  " + path, w), attrChrome | A_BOLD);
+}
+
+void App::drawSplitClose() {
+    for (int id = 1; id < (int)panes.size(); ++id) {
+        if (!panes[id].alive || panes[id].closeRect.w <= 0)
+            continue;
+        Rect r = panes[id].closeRect;
+        bool hov = mouseHover() && r.contains(mouseY, mouseX);
+        wput(stdscr, r.y, r.x, r.w, fitCols(" × ", r.w),
+             hov ? (attrHover | A_BOLD) : (attrChrome | A_BOLD));
+    }
+}
+
+void App::drawDropPreview() {
+    if (tabDragId < 0 || !leftButtonDown || !mouseValid)
+        return;
+    int id = paneAt(mouseX, mouseY);
+    if (id < 0)
+        return;
+    Rect r = panes[id].rect;
+    if (r.w <= 0 || r.h <= 0)
+        return;
+    DropDir dir = dropDirFor(r, mouseX, mouseY);
+    chtype attr = attrSel | A_BOLD;
+    if (dir == DropDir::Left || dir == DropDir::Right) {
+        int sx = r.x + r.w / 2;
+        if (sx >= r.x + r.w)
+            sx = r.x + r.w - 1;
+        for (int y = r.y; y < r.y + r.h; ++y)
+            wput(stdscr, y, sx, 1, "┃", attr);
+        int ay = r.y + r.h / 2;
+        if (ay >= r.y + r.h)
+            ay = r.y + r.h - 1;
+        int ax = dir == DropDir::Left ? sx - 1 : sx + 1;
+        if (ax >= r.x && ax < r.x + r.w)
+            wput(stdscr, ay, ax, 1, dir == DropDir::Left ? "◀" : "▶", attr);
+    } else {
+        int sy = r.y + r.h / 2;
+        if (sy >= r.y + r.h)
+            sy = r.y + r.h - 1;
+        for (int x = r.x; x < r.x + r.w; ++x)
+            wput(stdscr, sy, x, 1, "━", attr);
+        int ax = r.x + r.w / 2;
+        if (ax >= r.x + r.w)
+            ax = r.x + r.w - 1;
+        int ay = dir == DropDir::Top ? sy - 1 : sy + 1;
+        if (ay >= r.y && ay < r.y + r.h)
+            wput(stdscr, ay, ax, 1, dir == DropDir::Top ? "▲" : "▼", attr);
+    }
+}
+
+void App::drawDragHint() {
+    if (tabDragId < 0 || !leftButtonDown || !mouseValid)
+        return;
+    if (paneAt(mouseX, mouseY) < 0)
+        return;
+    std::string hint = i18n::tr(i18n::Key::SplitDropHint);
+    int x = taskButtonRect.w + 1;
+    int w = COLS - x;
+    if (w <= 0)
+        return;
+    int hw = std::min(utf8Cols(hint), w);
+    int hx = x + std::max(0, (w - hw) / 2);
+    wput(stdscr, statusY, hx, hw, utf8Clip(hint, hw), attrSel | A_BOLD);
 }
 
 void App::drawStatus() {
@@ -2797,7 +3415,70 @@ void App::refresh(bool fallbackToCwd) {
     }
 }
 
+void App::requestRootCacheLoad() {
+    if (tabs.empty() || activeTab < 0 || activeTab >= (int)tabs.size()) {
+        panes[0].loading = false;
+        return;
+    }
+    rootLazyGeneration++;
+    rootLazyLoading = true;
+    panes[0].loading = true;
+    if (!rootLazyLoader.request(tabs[activeTab].current, showHidden,
+                                rootLazyGeneration, false)) {
+        rootLazyLoading = false;
+        panes[0].loading = false;
+    }
+}
+
 bool App::pollDirectory() {
+    DirLoadResult lazy;
+    if (rootLazyLoader.poll(lazy)) {
+        if (lazy.generation == rootLazyGeneration) {
+            rootLazyLoading = false;
+            if (activePane != 0 && !tabs.empty() && activeTab >= 0 &&
+                activeTab < (int)tabs.size()) {
+                if (tabs[activeTab].current == lazy.path) {
+                    panes[0].allEntries = std::move(lazy.entries);
+                    for (Entry& e : panes[0].allEntries)
+                        e.type = typeFor(e.path, e.isDir, e.isLink);
+                    SortKey sk = tabs[activeTab].sortKey;
+                    bool asc = tabs[activeTab].sortAsc;
+                    std::sort(panes[0].allEntries.begin(),
+                              panes[0].allEntries.end(),
+                              [sk, asc](const Entry& a, const Entry& b) {
+                        if (a.isDir != b.isDir)
+                            return a.isDir;
+                        int cmp = 0;
+                        switch (sk) {
+                        case SortKey::Name:
+                            cmp = plat::caseCmp(a.name.c_str(), b.name.c_str());
+                            break;
+                        case SortKey::Date:
+                            cmp = (a.mtime < b.mtime) ? -1 : (a.mtime > b.mtime ? 1 : 0);
+                            break;
+                        case SortKey::Type:
+                            cmp = plat::caseCmp(a.type.c_str(), b.type.c_str());
+                            break;
+                        case SortKey::Size:
+                            cmp = (a.size < b.size) ? -1 : (a.size > b.size ? 1 : 0);
+                            break;
+                        }
+                        if (!asc)
+                            cmp = -cmp;
+                        if (cmp == 0)
+                            cmp = plat::caseCmp(a.name.c_str(), b.name.c_str());
+                        return cmp < 0;
+                    });
+                    panes[0].entries = panes[0].allEntries;
+                    panes[0].loading = false;
+                    return true;
+                }
+                requestRootCacheLoad();
+                return true;
+            }
+        }
+        return false;
+    }
     DirLoadResult result;
     if (!dirLoader.poll(result))
         return false;
@@ -2819,7 +3500,8 @@ bool App::pollDirectory() {
         } else if (histPos >= 0 && histPos < (int)history.size()) {
             history[histPos] = current;
         }
-        if (!tabs.empty() && activeTab >= 0 && activeTab < (int)tabs.size()) {
+        if (activePane == 0 && !tabs.empty() && activeTab >= 0 &&
+            activeTab < (int)tabs.size()) {
             tabs[activeTab].current = current;
             tabs[activeTab].history = history;
             tabs[activeTab].histPos = histPos;
@@ -4189,11 +4871,37 @@ void App::handleMouse() {
     mouseY = y;
     mouseValid = true;
     bool hoverChanged = (oldSig != hoverSignature(x, y));
+    int sbX = activeScrollbarX();
     bool inScrollArea = scrollbarVisible && y >= rowsTop && y <= rowsBottom &&
-                        x >= COLS - 2;
+                        x >= sbX && x < listX + listW;
 
     bool leftRelease = (ev.bstate & (BUTTON1_RELEASED | BUTTON1_CLICKED |
                                      BUTTON1_DOUBLE_CLICKED)) != 0;
+    if (leftRelease && tabDragId >= 0) {
+        int id = tabDragId;
+        bool moved = tabDragMoved ||
+                     std::abs(x - tabDragStartX) + std::abs(y - tabDragStartY) >= 2;
+        int dropPane = paneAt(x, y);
+        DropDir dropDir = DropDir::Bottom;
+        if (dropPane >= 0)
+            dropDir = dropDirFor(panes[dropPane].rect, x, y);
+        tabDragId = -1;
+        tabDragMoved = false;
+        leftButtonDown = false;
+        if (moved && dropPane >= 0) {
+            openSplitFromTab(id, dropPane, dropDir);
+            return;
+        }
+        if (moved)
+            return;
+        for (const auto& b : tabButtons) {
+            if (b.id == id && b.r.contains(y, x)) {
+                switchTab(id);
+                return;
+            }
+        }
+        return;
+    }
     if (leftRelease) {
         leftButtonDown = false;
         if (scrollbarDragging) {
@@ -4204,8 +4912,54 @@ void App::handleMouse() {
         if (inScrollArea)
             return;
     }
-    if (ev.bstate & BUTTON1_PRESSED)
+    if (tabDragId >= 0 && leftButtonDown) {
+        if (std::abs(x - tabDragStartX) + std::abs(y - tabDragStartY) >= 2)
+            tabDragMoved = true;
+        return;
+    }
+    if (ev.bstate & BUTTON1_PRESSED) {
         leftButtonDown = true;
+        if (y == toolbarY) {
+            bool overClose = false;
+            for (const auto& b : tabCloseButtons) {
+                if (b.r.contains(y, x)) {
+                    overClose = true;
+                    break;
+                }
+            }
+            if (!overClose) {
+                for (const auto& b : tabButtons) {
+                    if (b.r.contains(y, x)) {
+                        pathEditing = false;
+                        searchEditing = false;
+                        tabDragId = b.id;
+                        tabDragStartX = x;
+                        tabDragStartY = y;
+                        tabDragMoved = false;
+                        return;
+                    }
+                }
+            }
+        }
+        if (splitShown) {
+            for (int id = 1; id < (int)panes.size(); ++id) {
+                if (panes[id].alive && panes[id].closeRect.w > 0 &&
+                    panes[id].closeRect.contains(y, x)) {
+                    leftButtonDown = false;
+                    pathEditing = false;
+                    searchEditing = false;
+                    closePane(id);
+                    return;
+                }
+            }
+            int target = paneAt(x, y);
+            if (target >= 0 && target != activePane) {
+                leftButtonDown = false;
+                activatePane(target);
+                return;
+            }
+        }
+    }
 
     if (leftButtonDown && inScrollArea) {
         if (!scrollbarDragging) {
@@ -4240,8 +4994,12 @@ void App::handleMouse() {
         return;
     }
 
+    bool wheelActive = y >= headerY && y <= rowsBottom;
+    if (splitShown && activePane >= 0 && activePane < (int)panes.size() &&
+        !panes[activePane].rect.contains(y, x))
+        wheelActive = false;
     if (ev.bstate & (BUTTON4_PRESSED | BUTTON4_CLICKED)) {
-        if (y >= contentTop && y <= contentBottom) {
+        if (wheelActive) {
             scroll -= 3;
             int maxScroll = std::max(0, (int)entries.size() - visibleRows);
             scroll = std::clamp(scroll, 0, maxScroll);
@@ -4249,7 +5007,7 @@ void App::handleMouse() {
         return;
     }
     if (ev.bstate & (BUTTON5_PRESSED | BUTTON5_CLICKED)) {
-        if (y >= contentTop && y <= contentBottom) {
+        if (wheelActive) {
             scroll += 3;
             int maxScroll = std::max(0, (int)entries.size() - visibleRows);
             scroll = std::clamp(scroll, 0, maxScroll);
@@ -4306,6 +5064,14 @@ void App::handleMouse() {
         return;
     }
 
+    if (right && splitShown) {
+        int target = paneAt(x, y);
+        if (target >= 0 && target != activePane) {
+            activatePane(target);
+            return;
+        }
+    }
+
     if (left) {
         if (searchBoxRect.w > 0 && searchBoxRect.contains(y, x)) {
             pathEditing = false;
@@ -4355,7 +5121,8 @@ void App::handleMouse() {
         return;
 
     if (right) {
-        if (y >= rowsTop && y <= rowsBottom) {
+        if (y >= rowsTop && y <= rowsBottom &&
+            (!splitShown || (x >= listX && x < listX + listW))) {
             int idx = scroll + (y - rowsTop);
             if (idx >= 0 && idx < (int)entries.size()) {
                 cursor = idx;
@@ -4412,7 +5179,8 @@ void App::handleMouse() {
         return;
     }
 
-    if (y >= rowsTop && y <= rowsBottom) {
+    if (y >= rowsTop && y <= rowsBottom &&
+        (!splitShown || (x >= listX && x < listX + listW))) {
         int idx = scroll + (y - rowsTop);
         bool shift = (ev.bstate & BUTTON_SHIFT) != 0;
         bool ctrl = (ev.bstate & BUTTON_CTRL) != 0;
@@ -4843,7 +5611,12 @@ bool App::processChar(wint_t c) {
     } else if (c == 20) {
         newTab();
     } else if (c == 23) {
-        closeTab(activeTab);
+        if (activePane != 0)
+            closePane(activePane);
+        else if (activeTab >= 0)
+            closeTab(activeTab);
+        else
+            shouldQuit = true;
     } else if (c == '\t') {
         if (tabs.size() > 1)
             switchTab((activeTab + 1) % (int)tabs.size());

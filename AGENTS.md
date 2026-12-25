@@ -5,8 +5,8 @@
 ## 项目概述
 
 TExplorer 是一个 C++17 终端文件管理器，界面和操作方式参考 Windows 资源管理器。
-支持目录浏览、标签页、面包屑导航、文件操作、后台任务、回收站、鼠标操作、排序、隐藏文件、
-多语言界面、窄终端自适应布局，以及 Linux / macOS / Windows 平台。
+支持目录浏览、标签页、将标签页拖到下方打开分屏、面包屑导航、文件操作、后台任务、回收站、
+鼠标操作、排序、隐藏文件、多语言界面、窄终端自适应布局，以及 Linux / macOS / Windows 平台。
 
 - Linux：ncursesw
 - macOS：系统 curses
@@ -64,7 +64,7 @@ where.exe ninja
     └── i18n.cpp
 ```
 
-- `src/main.cpp`：UI、事件循环、布局、绘制、鼠标、标签页、文件操作、对话框。
+- `src/main.cpp`：UI、事件循环、布局、绘制、鼠标、标签页、分屏、文件操作、对话框。
 - `src/platform.h`：平台抽象接口。
 - `src/platform.cpp`：Linux / macOS / Windows 平台实现。
 - `src/i18n.h` / `src/i18n.cpp`：多语言枚举、文本表、语言检测与格式化。
@@ -81,14 +81,29 @@ where.exe ninja
 
 - 状态：`current`、`allEntries`、`entries`、`selected`、`cursor`、`scroll`、`tabs`、`clipboard`、
   `searchQuery`、`searchEditing`、`pathInput`、`pathEditing`。
+- 分屏：`splitActive`、`splitShown`、`focusPane`、`splitTab`、`topAllEntries/topEntries/topLoading`、
+  `splitAllEntries/splitEntries/splitLoading`；活动面板复用 `current` / `entries` 等主状态，
+  非活动面板使用缓存。粗粒度的切换通过 `activatePane()`、`openSplitFromTab()`、`closeSplit()`。
 - 后台任务：`taskManager`、`spinnerFrame`、`notifiedTasks` 保存任务队列、旋转帧和已通知结果。
 - 目录读取：`dirLoader`、`dirGeneration`、`dirLoading` 保存异步读取器、结果代次和加载状态。
-- 标签页：`TabState` 保存每个标签的路径、历史、选择、光标、滚动位置和排序状态。
-- 布局：`computeLayout()` 计算工具栏、地址栏、表头、列表、侧边栏、状态栏和任务中心按钮的矩形。
+- 标签页：`TabState` 保存每个标签的路径、历史、选择、光标、滚动位置和排序状态；`saveActiveTab()`
+  只在 `focusPane == 0` 时写回标签页。下方分屏聚焦时切换标签页、新建或关闭标签会先调用
+  `activatePane(0)`。
+- 分屏：上下两个面板；将标签拖到内容区会复制该标签状态到下方分屏，原标签仍保留在标签栏。
+  分屏时隐藏导航窗格，下方分屏有静态路径栏或活动地址栏以及右侧关闭按钮 `×`；下方聚焦时
+  `Ctrl+W` 调用 `closeSplit()`，否则关闭当前标签页。`drawTabs()` 显示标签路径时需在
+  `focusPane != 0` 时读取 `tabs[i].current`，不要误用下方面板的 `current`。
+- 布局：`computeLayout()` 计算工具栏、动态地址栏、上下表头、列表、侧边栏、状态栏和任务中心按钮的矩形；
+  下方分屏聚焦时地址栏位于 `bottomAddrY` 并为右侧 `×` 预留 3 列（`addrW`）。
 - 绘制：`draw()` 调用 `drawTabs()`、`drawAddress()`、`drawSidebar()`、`drawList()`、
-  `drawScrollbar()`、`drawStatus()`；`drawAddress()` 调用 `drawSearchBox()` 绘制地址栏右侧搜索框；
+  `drawScrollbar()`、`drawStatus()`；分屏时通过 `drawPaneList()` / `drawPaneScrollbar()` 绘制两个面板，
+  `drawInactiveAddress()` 绘制静态非活动路径，`drawSplitClose()` 绘制关闭按钮，`drawDragHint()` 在拖动
+  标签进入内容区时显示提示。`drawAddress()` 调用 `drawSearchBox()` 绘制地址栏右侧搜索框；
   `drawStatus()` 负责左下角任务中心按钮和旋转指示；路径编辑时地址栏改为显示 `pathInput`。
-- 鼠标：`handleMouse()` 处理点击、双击、右键、滚轮、悬停、滚动条拖动和任务中心按钮。
+- 鼠标：`handleMouse()` 处理点击、双击、右键、滚轮、悬停、滚动条拖动、任务中心按钮、标签拖拽、
+  分屏关闭按钮和非活动面板焦点切换。标签按下先记录拖动候选，释放时未移动才切换标签，移动到内容区
+  则调用 `openSplitFromTab()`；不要按下标签立即切换，否则拖拽会被误判。悬停在分屏关闭按钮的签名
+  使用 `95000`，并需在 `hoverSignature()` 中同步。
 - 键盘：`processKey()` 处理功能键，`processChar()` 处理普通字符和快捷键；搜索框聚焦时
   `/` 与 `Ctrl+F` 进入编辑，输入经 `applySearchFilter()` 过滤列表，`searchCursor` /
   `pathCursor` 记录 UTF-8 字节位置，`←` / `→` / `Home` / `End` 移动光标，`Backspace` /
@@ -128,11 +143,12 @@ where.exe ninja
   不要在工作线程调用 `i18n`、`typeFor()` 或访问 `App` / curses 状态。
 - `typeFor()` 和 `sortEntries()` 在 UI 线程应用结果时执行；`pollDirectory()`
   负责保留光标 / 选择、处理导航失败回退和启动路径 fallback。
-- `entries` 是经过搜索过滤后的可见列表，原始目录项保存在 `allEntries`；
+- `entries` 是活动面板经过搜索过滤后的可见列表，原始目录项保存在 `allEntries`；
   `applySearchFilter()` 负责由 `allEntries` 生成 `entries` 并保持光标 / 选择有效。
   `refresh()` 只发起请求；主循环在 100ms 超时和每次输入后同时调用
   `pollTasks()` 与 `pollDirectory()`。`dirLoading` 为真时列表显示
-  `LoadingDirectory`。
+  `LoadingDirectory`。分屏时非活动面板的结果保存在 `top*` / `split*` 缓存中，
+  目录读取只更新当前活动面板；`pollDirectory()` 的失败回退写回标签页前必须检查 `focusPane == 0`。
 - 快速连续切换目录时，旧代次结果会被忽略；导航失败时恢复到上一个有效目录。
 - 权限错误通过 `DirLoadResult::permissionDenied` / `deniedPath` 传回 UI；
   `permissionDeniedDialog()` 弹出提示并建议以 sudo 重新启动 TExplorer。
@@ -203,9 +219,11 @@ where.exe ninja
   `←` / `→` / `Home` / `End` 移动 `pathCursor`，`Backspace` / `Delete` 删除光标前 / 后字符；
   `Tab` 由 `requestPathCompletion()` 异步补全，单一匹配补全完整路径，多匹配补全公共前缀并显示候选。
 - 搜索框和路径编辑框通过 `drawInput()` 绘制反显方块光标（`attr ^ A_REVERSE`），内容超宽时水平裁剪并保证光标可见。
-- 滚动条是单列滑块：非活动 `⏐`，悬停/拖动 `┃`；拖动区域为最后两列。
+- 滚动条是单列滑块：非活动 `⏐`，悬停/拖动 `┃`；拖动区域为最后两列。分屏时滚轮只滚动活动面板。
 - 对话框和右键菜单是独立窗口，通过 `REPORT_MOUSE_POSITION` 处理悬停；
   修改它们的按钮/菜单项布局时，同步更新悬停命中逻辑。
+- `splitCloseRect` 由 `computeLayout()` 计算，仅在 `splitShown` 时有效；点击非活动面板时
+  首次点击只切换焦点，不选择项目。
 
 ### 颜色与主题
 
@@ -219,11 +237,14 @@ where.exe ninja
   `A_REVERSE` / `A_BOLD`。
 - 禁用控件不应显示悬停高亮。
 
-### 标签页与全局设置
+### 标签页、分屏与全局设置
 
 - 每个标签页独立保存路径、历史、选择、光标、滚动和排序。
 - `showHidden`、`showSidebar` 等视图设置是全局的，所有标签共享。
-- 新增标签状态字段时，检查 `TabState`、`snapshotTab()`、`saveActiveTab()`、`loadTab()`。
+- 新增标签状态字段时，检查 `TabState`、`snapshotTab()`、`saveActiveTab()`、`loadTab()`；
+  分屏缓存切换时同步检查 `activatePane()`、`openSplitFromTab()`、`closeSplit()` 和绘制缓存。
+- 分屏复制标签状态但不删除标签；上下分屏共用标签栏与全局视图设置，各自保留浏览状态。
+- 下方分屏关闭按钮和 `Ctrl+W` 关闭下方分屏；关闭后恢复上方标签页和导航窗格。
 
 ### 回收站
 
@@ -296,6 +317,8 @@ cmake --build build
 
 3. 手动检查受影响功能：
    - 键盘导航、标签页切换/关闭、地址栏和面包屑
+   - 分屏：拖动标签到内容区打开/替换下方分屏、上下独立导航、点击面板切换焦点、
+     下方地址栏和搜索框可用、点击 `×` 或下方聚焦时 `Ctrl+W` 关闭分屏、关闭后标签页状态正确
    - 文件选择、多选、排序、隐藏文件、侧边栏
    - 搜索框：`/` / `Ctrl+F` / 鼠标点击聚焦、实时过滤、无结果提示、`←` / `→` 光标移动与
      按光标插入 / 删除、`Esc` 清除、刷新保留筛选、切换目录清除搜索
@@ -326,6 +349,7 @@ set -g mouse on
 ```
 
 测试鼠标时注意：ncurses 的 `MEVENT` 坐标是 0 基，而 X10 协议输入是 1 基。
+合成点击 / 拖拽时建议在 press、release（以及拖拽 motion）之间留短暂间隔，避免多个事件被合并；
 不要依赖真实鼠标；必要时可用合成事件，但最终应尽量在真实终端中复核。
 
 ## 安装与卸载脚本
