@@ -359,16 +359,13 @@ static std::string asciiLower(std::string s) {
     return s;
 }
 
-static std::string inputView(const std::string& raw, size_t cursor, int width) {
-    if (width <= 0)
-        return "";
+static void drawInput(WINDOW* win, int y, int x, int width,
+                      const std::string& raw, size_t cursor, chtype attr) {
+    if (!win || width <= 0)
+        return;
     std::string s = sanitize(raw);
     if (cursor > s.size())
         cursor = s.size();
-
-    std::string withCursor = s.substr(0, cursor) + "▏" + s.substr(cursor);
-    if (utf8Cols(withCursor) <= width)
-        return fitCols(withCursor, width);
 
     std::vector<size_t> bpos;
     bpos.push_back(0);
@@ -384,9 +381,24 @@ static std::string inputView(const std::string& raw, size_t cursor, int width) {
         ci = bpos.size() - 1;
     cursor = bpos[ci];
 
-    int rem = width - 1;
+    bool hasChar = ci + 1 < bpos.size();
+    std::string cursorText = " ";
+    size_t afterIdx = ci;
+    int cursorCols = 1;
+    if (hasChar) {
+        std::string ch = s.substr(bpos[ci], bpos[ci + 1] - bpos[ci]);
+        int cw = utf8Cols(ch);
+        if (cw > 0 && cw <= width) {
+            cursorText = ch;
+            cursorCols = cw;
+        }
+        afterIdx = ci + 1;
+    }
+
+    int rem = width - cursorCols;
     int totalBefore = utf8Cols(s.substr(0, cursor));
-    int totalAfter = utf8Cols(s.substr(cursor));
+    size_t afterPos = bpos[afterIdx];
+    int totalAfter = utf8Cols(s.substr(afterPos));
     int rightBudget = std::min(totalAfter, rem / 2);
     int leftBudget = rem - rightBudget;
     if (leftBudget > totalBefore) {
@@ -403,7 +415,7 @@ static std::string inputView(const std::string& raw, size_t cursor, int width) {
         --li;
         usedLeft += w;
     }
-    size_t ri = ci;
+    size_t ri = afterIdx;
     int usedRight = 0;
     while (ri + 1 < bpos.size()) {
         int w = utf8Cols(s.substr(bpos[ri], bpos[ri + 1] - bpos[ri]));
@@ -412,9 +424,22 @@ static std::string inputView(const std::string& raw, size_t cursor, int width) {
         ++ri;
         usedRight += w;
     }
-    std::string view = s.substr(bpos[li], cursor - bpos[li]) + "▏" +
-                       s.substr(cursor, bpos[ri] - cursor);
-    return fitCols(view, width);
+
+    wput(win, y, x, width, "", attr);
+    int col = x;
+    std::string before = s.substr(bpos[li], cursor - bpos[li]);
+    if (!before.empty()) {
+        int bw = utf8Cols(before);
+        wput(win, y, col, bw, before, attr);
+        col += bw;
+    }
+    wput(win, y, col, cursorCols, cursorText, attr ^ A_REVERSE);
+    col += cursorCols;
+    std::string after = s.substr(bpos[afterIdx], bpos[ri] - bpos[afterIdx]);
+    if (!after.empty()) {
+        int aw = utf8Cols(after);
+        wput(win, y, col, aw, after, attr);
+    }
 }
 
 static std::string humanSize(uintmax_t n) {
@@ -2048,10 +2073,9 @@ void App::drawAddress() {
         crumbRects.clear();
         crumbPaths.clear();
         int fieldW = rightLimit - startX;
-        if (fieldW > 0) {
-            wput(stdscr, addrY, startX, fieldW,
-                 inputView(pathInput, pathCursor, fieldW), attrChrome | A_BOLD);
-        }
+        if (fieldW > 0)
+            drawInput(stdscr, addrY, startX, fieldW, pathInput, pathCursor,
+                      attrChrome | A_BOLD);
         drawSearchBox();
         return;
     }
@@ -2170,10 +2194,15 @@ void App::drawSearchBox() {
         attr = attrChrome | A_DIM;
 
     int inner = std::max(0, w - 2);
-    std::string text;
     if (searchEditing) {
-        text = inputView(searchQuery, searchCursor, inner);
-    } else if (!searchQuery.empty()) {
+        wput(stdscr, addrY, x, w, "", attr);
+        wput(stdscr, addrY, x, 1, "[", attr);
+        drawInput(stdscr, addrY, x + 1, inner, searchQuery, searchCursor, attr);
+        wput(stdscr, addrY, x + w - 1, 1, "]", attr);
+        return;
+    }
+    std::string text;
+    if (!searchQuery.empty()) {
         text = utf8Clip(sanitize(searchQuery), inner);
     } else {
         text = utf8Clip(i18n::tr(i18n::Key::SearchPlaceholder), inner);

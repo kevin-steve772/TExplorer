@@ -202,7 +202,7 @@ where.exe ninja
   `commitPathInput()` 处理输入，`Enter` 解析相对路径和 `~` 后调用 `navigate()`，`Esc` 取消；
   `←` / `→` / `Home` / `End` 移动 `pathCursor`，`Backspace` / `Delete` 删除光标前 / 后字符；
   `Tab` 由 `requestPathCompletion()` 异步补全，单一匹配补全完整路径，多匹配补全公共前缀并显示候选。
-- 搜索框和路径编辑框通过 `inputView()` 绘制光标 `▏`，内容超宽时水平裁剪并保证光标可见。
+- 搜索框和路径编辑框通过 `drawInput()` 绘制反显方块光标（`attr ^ A_REVERSE`），内容超宽时水平裁剪并保证光标可见。
 - 滚动条是单列滑块：非活动 `⏐`，悬停/拖动 `┃`；拖动区域为最后两列。
 - 对话框和右键菜单是独立窗口，通过 `REPORT_MOUSE_POSITION` 处理悬停；
   修改它们的按钮/菜单项布局时，同步更新悬停命中逻辑。
