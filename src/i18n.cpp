@@ -374,16 +374,16 @@ const Entry kEntries[] = {
 
     {Key::About, {"About", "关于", "關於", "关于（谁写的？）"}},
     {Key::AboutLine1, {
-        "TExplorer v1.2.0 - terminal file manager",
-        "TExplorer v1.2.0 - 终端文件管理器",
-        "TExplorer v1.2.0 - 終端檔案管理器",
-        "TExplorer v1.2.0 - 终端文件管理器（不是资源管理器）",
+        "TExplorer v1.3.0 [New Year's Day Update] - terminal file manager",
+        "TExplorer v1.3.0 [元旦更新] - 终端文件管理器",
+        "TExplorer v1.3.0 [元旦更新] - 終端檔案管理器",
+        "TExplorer v1.3.0 [元旦更新] - 终端文件管理器（不是资源管理器）",
     }},
     {Key::AboutLine2, {
-        "by kevin-steve772",
-        "by kevin-steve772",
-        "by kevin-steve772",
-        "by kevin-steve772",
+        "Copyright(C) 2026 kevin-steve772 - 本项目使用GNU General Public License v3.0许可证。",
+        "Copyright(C) 2026 kevin-steve772 - 本项目使用GNU General Public License v3.0许可证。",
+        "Copyright(C) 2026 kevin-steve772 - 本项目使用GNU General Public License v3.0许可证。",
+        "Copyright(C) 2026 kevin-steve772 - 本项目使用GNU General Public License v3.0许可证。",
     }},
     {Key::AboutLine3, {
         "https://github.com/kevin-steve772/TExplorer",
