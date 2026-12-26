@@ -68,6 +68,7 @@ struct AppSettings {
     i18n::Lang lang = i18n::Lang::SimplifiedChinese;
     Theme theme = Theme::Dark;
     bool highContrast = false;
+    bool animations = true;
     bool hasLanguage = false;
 };
 
@@ -172,18 +173,25 @@ static bool readConfig(const fs::path& path, AppSettings& out) {
         out.highContrast = highContrast;
         any = true;
     }
+    bool animations = true;
+    if (configBoolValue(text, "animations", animations)) {
+        out.animations = animations;
+        any = true;
+    }
     return any;
 }
 
 static bool writeConfig(const fs::path& path, i18n::Lang lang, Theme theme,
-                        bool highContrast) {
+                        bool highContrast, bool animations) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     if (!out)
         return false;
     out << "{\n  \"language\": \"" << i18n::languageCode(lang)
         << "\",\n  \"theme\": \"" << themeCode(theme)
         << "\",\n  \"highContrast\": "
-        << (highContrast ? "true" : "false") << "\n}\n";
+        << (highContrast ? "true" : "false")
+        << ",\n  \"animations\": "
+        << (animations ? "true" : "false") << "\n}\n";
     out.close();
     return !out.fail();
 }
@@ -1916,12 +1924,111 @@ private:
     std::vector<Job> jobs_;
 };
 
+static constexpr int kFxDurationMs = 180;
+
+class WindowAnimator {
+public:
+    WindowAnimator(WINDOW* content, int y, int x, int w, int h, bool animate,
+                   bool topDown = false)
+        : content_(content), y_(y), x_(x), w_(w), h_(h), animate_(animate),
+          topDown_(topDown) {
+        if (!animate_ || !content_ || w_ <= 0 || h_ <= 0)
+            return;
+        bg_ = newwin(h_, w_, y_, x_);
+        if (bg_ && copywin(curscr, bg_, y_, x_, 0, 0, h_ - 1, w_ - 1, FALSE) == ERR) {
+            delwin(bg_);
+            bg_ = nullptr;
+        }
+        if (!bg_)
+            animate_ = false;
+    }
+
+    ~WindowAnimator() {
+        if (stage_)
+            delwin(stage_);
+        if (bg_)
+            delwin(bg_);
+    }
+
+    void present() {
+        if (!animate_ || opened_) {
+            wrefresh(content_);
+            return;
+        }
+        if (!ensureStage()) {
+            animate_ = false;
+            wrefresh(content_);
+            return;
+        }
+        const int frames = 10;
+        for (int i = 1; i <= frames; ++i) {
+            double t = (double)i / frames;
+            t = t * t * (3.0 - 2.0 * t);
+            int curH = std::clamp((int)std::lround(h_ * t), std::min(2, h_), h_);
+            drawFrame(curH);
+            if (i < frames)
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+        opened_ = true;
+        wrefresh(content_);
+    }
+
+    void close() {
+        if (!animate_ || !opened_)
+            return;
+        if (!ensureStage())
+            return;
+        const int frames = 10;
+        for (int i = 1; i <= frames; ++i) {
+            double t = (double)i / frames;
+            t = t * t * (3.0 - 2.0 * t);
+            int curH = (int)std::lround(h_ * (1.0 - t));
+            if (curH < 2)
+                curH = 0;
+            drawFrame(curH);
+            if (i < frames)
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+        opened_ = false;
+    }
+
+private:
+    bool ensureStage() {
+        if (stage_)
+            return true;
+        stage_ = newwin(h_, w_, y_, x_);
+        return stage_ != nullptr;
+    }
+
+    void drawFrame(int curH) {
+        if (!stage_ || !bg_)
+            return;
+        copywin(bg_, stage_, 0, 0, 0, 0, h_ - 1, w_ - 1, FALSE);
+        if (curH > 0 && content_) {
+            curH = std::min(curH, h_);
+            int srcY = topDown_ ? 0 : (h_ - curH) / 2;
+            int dstY = topDown_ ? 0 : srcY;
+            copywin(content_, stage_, srcY, 0, dstY, 0,
+                    srcY + curH - 1, w_ - 1, FALSE);
+        }
+        wrefresh(stage_);
+    }
+
+    WINDOW* content_ = nullptr;
+    WINDOW* bg_ = nullptr;
+    WINDOW* stage_ = nullptr;
+    int y_ = 0, x_ = 0, w_ = 0, h_ = 0;
+    bool animate_ = false;
+    bool opened_ = false;
+    bool topDown_ = false;
+};
+
 class App {
 public:
     explicit App(fs::path start, Theme theme = Theme::Dark,
-                 bool highContrast = false)
+                 bool highContrast = false, bool animations = true)
         : startPath(std::move(start)), theme(theme),
-          highContrast(highContrast) {}
+          highContrast(highContrast), animations(animations) {}
 
     void run();
 
@@ -2015,6 +2122,10 @@ private:
         int pane = -1;
         bool splitX = false;
         int ratio = 50;
+        bool animating = false;
+        int animFrom = 50;
+        int animTo = 50;
+        std::chrono::steady_clock::time_point animStart{};
         std::unique_ptr<PaneNode> first;
         std::unique_ptr<PaneNode> second;
         bool isLeaf() const { return pane >= 0; }
@@ -2047,6 +2158,7 @@ private:
     fs::path startPath;
     Theme theme = Theme::Dark;
     bool highContrast = false;
+    bool animations = true;
     fs::path current;
     fs::path trashFiles;
     fs::path trashInfo;
@@ -2126,6 +2238,10 @@ private:
     int crumbAreaX = 13;
     int statusY = 0;
     int sidebarW = 0;
+    double sidebarCurrent = -1.0;
+    int sidebarFrom = 0, sidebarTo = 0;
+    bool sidebarAnimating = false;
+    std::chrono::steady_clock::time_point sidebarAnimStart;
     int listX = 0, listW = 0;
     int headerY = 0, rowsTop = 0, rowsBottom = 0, visibleRows = 0;
     Columns activeCols;
@@ -2178,6 +2294,10 @@ private:
     bool removePaneLeaf(std::unique_ptr<PaneNode>& n, int id, int& candidate);
     int firstLeafId(const PaneNode* n) const;
     void layoutPaneTree(PaneNode* n, int x, int y, int w, int h);
+    PaneNode* findPaneLeaf(PaneNode* n, int pane) const;
+    void startSplitAnim(PaneNode* node, bool newFirst);
+    void stopAnimations();
+    bool animationsRunning() const;
     Columns makeColumns(int listX, int listW) const;
     PaneList activePaneList();
     void computeLayout();
@@ -2301,7 +2421,7 @@ std::string App::themeLabel() const {
 }
 
 bool App::saveSettings() {
-    if (writeConfig(configFilePath(), i18n::language(), theme, highContrast))
+    if (writeConfig(configFilePath(), i18n::language(), theme, highContrast, animations))
         return true;
     setStatus(i18n::tr(i18n::Key::ConfigSaveFailed));
     return false;
@@ -2892,6 +3012,7 @@ int App::chooseSession(const std::vector<ShelvedSession>& sessions) {
     if (!win)
         return -1;
     keypad(win, TRUE);
+    WindowAnimator fx(win, y, x, w, h, animations);
     wtimeout(win, -1);
 
     std::string resumeLabel = i18n::tr(i18n::Key::ResumeSession);
@@ -2986,7 +3107,7 @@ int App::chooseSession(const std::vector<ShelvedSession>& sessions) {
                       hoverBtn == 0 || buttonFocus == 0, attrHover, attrSelHover);
         drawDlgButton(win, by, bx2, newLabel, false,
                       hoverBtn == 1 || buttonFocus == 1, attrHover, attrSelHover);
-        wrefresh(win);
+        fx.present();
 
         wint_t wc = 0;
         int r = wget_wch(win, &wc);
@@ -3079,6 +3200,7 @@ int App::chooseSession(const std::vector<ShelvedSession>& sessions) {
             }
         }
     }
+    fx.close();
     delwin(win);
     return result;
 }
@@ -3123,10 +3245,11 @@ void App::run() {
 
     bool running = true;
     while (running) {
+        timeout(animationsRunning() ? 16 : 100);
         wint_t wc = 0;
         int r = get_wch(&wc);
         if (r == ERR) {
-            bool dirty = false;
+            bool dirty = animationsRunning();
             if (pollTasks())
                 dirty = true;
             if (pollDirectory())
@@ -3244,6 +3367,62 @@ App::Columns App::makeColumns(int listX, int listW) const {
     return c;
 }
 
+App::PaneNode* App::findPaneLeaf(PaneNode* n, int pane) const {
+    if (!n)
+        return nullptr;
+    if (n->isLeaf())
+        return n->pane == pane ? n : nullptr;
+    if (PaneNode* found = findPaneLeaf(n->first.get(), pane))
+        return found;
+    return findPaneLeaf(n->second.get(), pane);
+}
+
+void App::startSplitAnim(PaneNode* node, bool newFirst) {
+    if (!node || node->isLeaf())
+        return;
+    if (!animations) {
+        node->animating = false;
+        return;
+    }
+    node->animFrom = newFirst ? 8 : 92;
+    node->animTo = node->ratio;
+    node->animStart = std::chrono::steady_clock::now();
+    node->animating = true;
+}
+
+void App::stopAnimations() {
+    sidebarAnimating = false;
+    auto clearTree = [](auto&& self, PaneNode* n) -> void {
+        if (!n)
+            return;
+        n->animating = false;
+        if (!n->isLeaf()) {
+            self(self, n->first.get());
+            self(self, n->second.get());
+        }
+    };
+    clearTree(clearTree, paneRoot.get());
+    for (TabState& tab : tabs) {
+        if (tab.saved)
+            clearTree(clearTree, tab.saved->root.get());
+    }
+}
+
+bool App::animationsRunning() const {
+    if (!animations)
+        return false;
+    if (sidebarAnimating)
+        return true;
+    auto splitActive = [](auto&& self, const PaneNode* n) -> bool {
+        if (!n)
+            return false;
+        if (!n->isLeaf() && n->animating)
+            return true;
+        return self(self, n->first.get()) || self(self, n->second.get());
+    };
+    return splitActive(splitActive, paneRoot.get());
+}
+
 void App::layoutPaneTree(PaneNode* n, int x, int y, int w, int h) {
     if (!n)
         return;
@@ -3260,12 +3439,24 @@ void App::layoutPaneTree(PaneNode* n, int x, int y, int w, int h) {
         }
         return;
     }
+    double ratioPct = n->ratio;
+    if (n->animating) {
+        double elapsed = (double)std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - n->animStart)
+                             .count() /
+                         1000.0;
+        double t = std::clamp(elapsed / kFxDurationMs, 0.0, 1.0);
+        double eased = t * t * (3.0 - 2.0 * t);
+        ratioPct = n->animFrom + (n->animTo - n->animFrom) * eased;
+        if (t >= 1.0)
+            n->animating = false;
+    }
     if (n->splitX) {
-        int w1 = w > 1 ? std::clamp((int)std::lround(w * n->ratio / 100.0), 1, w - 1) : w;
+        int w1 = w > 1 ? std::clamp((int)std::lround(w * ratioPct / 100.0), 1, w - 1) : w;
         layoutPaneTree(n->first.get(), x, y, w1, h);
         layoutPaneTree(n->second.get(), x + w1, y, std::max(0, w - w1), h);
     } else {
-        int h1 = h > 1 ? std::clamp((int)std::lround(h * n->ratio / 100.0), 1, h - 1) : h;
+        int h1 = h > 1 ? std::clamp((int)std::lround(h * ratioPct / 100.0), 1, h - 1) : h;
         layoutPaneTree(n->first.get(), x, y, w, h1);
         layoutPaneTree(n->second.get(), x, y + h1, w, std::max(0, h - h1));
     }
@@ -3315,7 +3506,46 @@ void App::computeLayout() {
         panes[activePane].alive && panes[activePane].rect.h > 0)
         ar = panes[activePane].rect;
 
-    sidebarW = (!splitShown && showSidebar && W >= 72) ? 26 : 0;
+    int sidebarTarget = (!splitShown && showSidebar && W >= 72) ? 26 : 0;
+    if (sidebarCurrent < 0.0) {
+        sidebarCurrent = sidebarTarget;
+        sidebarFrom = sidebarTarget;
+        sidebarTo = sidebarTarget;
+    } else if (!animations) {
+        sidebarAnimating = false;
+        sidebarCurrent = sidebarTarget;
+        sidebarFrom = sidebarTarget;
+        sidebarTo = sidebarTarget;
+    } else if (sidebarAnimating) {
+        double elapsed = (double)std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - sidebarAnimStart)
+                             .count() /
+                         1000.0;
+        double t = std::clamp(elapsed / kFxDurationMs, 0.0, 1.0);
+        double eased = t * t * (3.0 - 2.0 * t);
+        sidebarCurrent = sidebarFrom + (sidebarTo - sidebarFrom) * eased;
+        if (t >= 1.0) {
+            sidebarCurrent = sidebarTo;
+            sidebarAnimating = false;
+        }
+    }
+    if (animations && !sidebarAnimating &&
+        std::lround(sidebarCurrent) != sidebarTarget) {
+        sidebarFrom = (int)std::lround(sidebarCurrent);
+        sidebarTo = sidebarTarget;
+        sidebarAnimStart = std::chrono::steady_clock::now();
+        sidebarAnimating = true;
+        sidebarCurrent = sidebarFrom;
+    } else if (animations && sidebarAnimating && sidebarTo != sidebarTarget) {
+        sidebarFrom = (int)std::lround(sidebarCurrent);
+        sidebarTo = sidebarTarget;
+        sidebarAnimStart = std::chrono::steady_clock::now();
+        sidebarAnimating = true;
+        sidebarCurrent = sidebarFrom;
+    } else if (!sidebarAnimating) {
+        sidebarCurrent = sidebarTarget;
+    }
+    sidebarW = std::clamp((int)std::lround(sidebarCurrent), 0, W);
     addrX = ar.x;
     addrY = ar.y;
     headerY = ar.y + 1;
@@ -3720,10 +3950,12 @@ void App::openSplitFromTab(int tabId, int targetPane, DropDir dir) {
         panes[newId].alive = true;
         panes[newId].view = std::move(copy);
         panes[newId].loading = true;
+        PaneNode* targetNode = findPaneLeaf(paneRoot.get(), targetPane);
         if (!splitPaneLeaf(paneRoot.get(), targetPane, newId, dir)) {
             panes.pop_back();
             return;
         }
+        startSplitAnim(targetNode, dir == DropDir::Left || dir == DropDir::Top);
         paneCount++;
         panes[oldActive].loading = false;
         activePane = newId;
@@ -3757,12 +3989,14 @@ void App::openSplitFromTab(int tabId, int targetPane, DropDir dir) {
         focusId = leaf >= 0 ? leaf : base;
     }
     std::unique_ptr<PaneNode> sub = std::move(ws->root);
+    PaneNode* targetNode = findPaneLeaf(paneRoot.get(), targetPane);
     if (!attachPaneTreeAt(paneRoot.get(), targetPane, sub, dir)) {
         remapPaneTree(sub.get(), -base);
         ws->root = std::move(sub);
         srcTab.saved = std::move(ws);
         return;
     }
+    startSplitAnim(targetNode, dir == DropDir::Left || dir == DropDir::Top);
     panes.reserve(panes.size() + ws->panes.size());
     for (PaneState& ps : ws->panes) {
         ps.rect = Rect{};
@@ -5587,6 +5821,7 @@ int App::popupChoice(const std::vector<std::string>& options, int current,
     if (!win)
         return -1;
     keypad(win, TRUE);
+    WindowAnimator fx(win, y, x, w, h, animations, true);
 
     int focus = std::clamp(current, 0, total - 1);
     int top = 0;
@@ -5632,7 +5867,7 @@ int App::popupChoice(const std::vector<std::string>& options, int current,
             mvwaddch(win, 1, w - 2, ACS_UARROW);
         if (top + n < total)
             mvwaddch(win, h - 2, w - 2, ACS_DARROW);
-        wrefresh(win);
+        fx.present();
 
         wint_t wc = 0;
         int r = wget_wch(win, &wc);
@@ -5686,27 +5921,28 @@ int App::popupChoice(const std::vector<std::string>& options, int current,
         }
     }
 
+    fx.close();
     delwin(win);
     return ret;
 }
 
 void App::showSettings() {
     draw();
-    if (COLS < 50 || LINES < 16) {
+    if (COLS < 50 || LINES < 18) {
         infoDialog(i18n::tr(i18n::Key::Settings),
                    {i18n::tr(i18n::Key::TerminalTooSmall)});
         return;
     }
 
     int w = std::min(COLS - 4, 72);
-    int h = 16;
+    int h = 18;
     int y = (LINES - h) / 2;
     int x = (COLS - w) / 2;
-    int rowY[5] = {2, 4, 6, 8, 10};
+    int rowY[6] = {2, 4, 6, 8, 10, 12};
     int valX = 2 + std::min(34, w / 2);
     int valW = w - valX - 3;
-    int hintY = 12;
-    int closeY = 14;
+    int hintY = 14;
+    int closeY = 16;
     int closeW = dlgButtonW(i18n::tr(i18n::Key::Close));
     int closeX = (w - closeW) / 2;
 
@@ -5714,6 +5950,7 @@ void App::showSettings() {
     if (!win)
         return;
     keypad(win, TRUE);
+    WindowAnimator fx(win, y, x, w, h, animations);
 
     int focus = 0;
     bool close = false;
@@ -5734,6 +5971,14 @@ void App::showSettings() {
     auto toggleHighContrast = [&]() {
         highContrast = !highContrast;
         applyTheme();
+        saveSettings();
+        draw();
+    };
+
+    auto toggleAnimations = [&]() {
+        animations = !animations;
+        if (!animations)
+            stopAnimations();
         saveSettings();
         draw();
     };
@@ -5779,7 +6024,7 @@ void App::showSettings() {
 
         int hoverRow = -1;
         if (mouseValid) {
-            for (int i = 0; i < 5; ++i) {
+            for (int i = 0; i < 6; ++i) {
                 if (mouseY == rowY[i] && mouseX >= 2 && mouseX < w - 2) {
                     hoverRow = i;
                     break;
@@ -5787,22 +6032,24 @@ void App::showSettings() {
             }
         }
 
-        std::string labels[5] = {
+        std::string labels[6] = {
             i18n::tr(i18n::Key::Language),
             i18n::tr(i18n::Key::Theme),
             i18n::tr(i18n::Key::HighContrast),
+            i18n::tr(i18n::Key::Animations),
             i18n::tr(i18n::Key::Help),
             i18n::tr(i18n::Key::About),
         };
-        std::string values[5] = {
+        std::string values[6] = {
             std::string(i18n::languageName(i18n::language())) + " ▼",
             themeLabel() + " ▼",
             i18n::tr(highContrast ? i18n::Key::On : i18n::Key::Off),
+            i18n::tr(animations ? i18n::Key::On : i18n::Key::Off),
             i18n::tr(i18n::Key::Open),
             i18n::tr(i18n::Key::Open),
         };
 
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < 6; ++i) {
             bool focused = focus == i;
             chtype attr = focused
                               ? (hoverRow == i ? attrSelHover : attrSel) | A_BOLD
@@ -5819,8 +6066,8 @@ void App::showSettings() {
         bool hoverClose = mouseValid && mouseY == closeY &&
                           mouseX >= closeX && mouseX < closeX + closeW;
         drawDlgButton(win, closeY, closeX, i18n::tr(i18n::Key::Close),
-                      focus == 5, hoverClose, attrHover, attrSelHover);
-        wrefresh(win);
+                      focus == 6, hoverClose, attrHover, attrSelHover);
+        fx.present();
 
         wint_t wc = 0;
         int r = wget_wch(win, &wc);
@@ -5843,7 +6090,7 @@ void App::showSettings() {
                             lx < closeX + closeW) {
                             close = true;
                         } else if (lx >= 2 && lx < w - 2) {
-                            for (int i = 0; i < 5; ++i) {
+                            for (int i = 0; i < 6; ++i) {
                                 if (ly == rowY[i]) {
                                     focus = i;
                                     if (i < 2)
@@ -5851,6 +6098,8 @@ void App::showSettings() {
                                     else if (i == 2)
                                         toggleHighContrast();
                                     else if (i == 3)
+                                        toggleAnimations();
+                                    else if (i == 4)
                                         showHelp();
                                     else
                                         showAbout();
@@ -5861,21 +6110,23 @@ void App::showSettings() {
                     }
                 }
             } else if (wc == KEY_UP) {
-                focus = (focus + 5) % 6;
+                focus = (focus + 6) % 7;
             } else if (wc == KEY_DOWN) {
-                focus = (focus + 1) % 6;
+                focus = (focus + 1) % 7;
             } else if (wc == KEY_HOME) {
                 focus = 0;
             } else if (wc == KEY_END) {
-                focus = 5;
+                focus = 6;
             } else if (wc == KEY_ENTER) {
                 if (focus < 2)
                     openChoice(focus);
                 else if (focus == 2)
                     toggleHighContrast();
                 else if (focus == 3)
-                    showHelp();
+                    toggleAnimations();
                 else if (focus == 4)
+                    showHelp();
+                else if (focus == 5)
                     showAbout();
                 else
                     close = true;
@@ -5891,17 +6142,22 @@ void App::showSettings() {
                 else if (focus == 2)
                     toggleHighContrast();
                 else if (focus == 3)
-                    showHelp();
+                    toggleAnimations();
                 else if (focus == 4)
+                    showHelp();
+                else if (focus == 5)
                     showAbout();
                 else
                     close = true;
             } else if (wc == ' ' && focus == 2) {
                 toggleHighContrast();
+            } else if (wc == ' ' && focus == 3) {
+                toggleAnimations();
             }
         }
     }
 
+    fx.close();
     delwin(win);
     draw();
 }
@@ -5997,6 +6253,7 @@ void App::showTaskCenter() {
     if (!win)
         return;
     keypad(win, TRUE);
+    WindowAnimator fx(win, y, x, w, h, animations);
     wtimeout(win, 100);
 
     std::string closeLabel = i18n::tr(i18n::Key::Close);
@@ -6041,7 +6298,7 @@ void App::showTaskCenter() {
 
         drawDlgButton(win, by, bx, closeLabel, true, hoverClose,
                       attrHover, attrSelHover);
-        wrefresh(win);
+        fx.present();
 
         wint_t wc = 0;
         int r = wget_wch(win, &wc);
@@ -6091,6 +6348,7 @@ void App::showTaskCenter() {
         }
     }
 
+    fx.close();
     delwin(win);
     pollTasks();
 }
@@ -6940,6 +7198,7 @@ int App::showDialog(const std::string& title, const std::vector<std::string>& ra
     if (!win)
         return -1;
     keypad(win, TRUE);
+    WindowAnimator fx(win, y, x, w, h, animations);
     int focus = std::clamp(defaultIdx, 0, (int)buttons.size() - 1);
     int ret = -1;
     int mouseY = -1, mouseX = -1;
@@ -6979,7 +7238,7 @@ int App::showDialog(const std::string& title, const std::vector<std::string>& ra
         for (size_t i = 0; i < buttons.size(); ++i)
             drawDlgButton(win, by, bxs[i], buttons[i], (int)i == focus,
                           hoverBtn == (int)i, attrHover, attrSelHover);
-        wrefresh(win);
+        fx.present();
 
         wint_t wc = 0;
         int r = wget_wch(win, &wc);
@@ -7028,6 +7287,7 @@ int App::showDialog(const std::string& title, const std::vector<std::string>& ra
         }
     }
 
+    fx.close();
     delwin(win);
     return ret;
 }
@@ -7063,6 +7323,7 @@ bool App::inputDialog(const std::string& title, const std::string& label, std::s
     if (!win)
         return false;
     keypad(win, TRUE);
+    WindowAnimator fx(win, y, x, w, h, animations);
 
     std::string val = value;
     size_t pos = val.size();
@@ -7116,7 +7377,7 @@ bool App::inputDialog(const std::string& title, const std::string& label, std::s
                       attrHover, attrSelHover);
         drawDlgButton(win, btnY, noX, cancelLabel, false, hoverBtn == 1,
                       attrHover, attrSelHover);
-        wrefresh(win);
+        fx.present();
 
         wint_t wc = 0;
         int r = wget_wch(win, &wc);
@@ -7228,6 +7489,7 @@ bool App::inputDialog(const std::string& title, const std::string& label, std::s
         }
     }
 
+    fx.close();
     delwin(win);
     if (ok)
         value = val;
@@ -7254,6 +7516,7 @@ App::Cmd App::popupMenu(const std::vector<MenuItem>& items, int px, int py) {
     if (!win)
         return CMD_NONE;
     keypad(win, TRUE);
+    WindowAnimator fx(win, y, x, w, h, animations, true);
 
     auto firstEnabled = [&]() {
         for (int i = 0; i < total; ++i)
@@ -7319,7 +7582,7 @@ App::Cmd App::popupMenu(const std::vector<MenuItem>& items, int px, int py) {
             mvwaddch(win, 1, w - 2, ACS_UARROW);
         if (top + n < total)
             mvwaddch(win, h - 2, w - 2, ACS_DARROW);
-        wrefresh(win);
+        fx.present();
 
         wint_t wc = 0;
         int r = wget_wch(win, &wc);
@@ -7384,6 +7647,7 @@ App::Cmd App::popupMenu(const std::vector<MenuItem>& items, int px, int py) {
         }
     }
 
+    fx.close();
     delwin(win);
     return ret;
 }
@@ -7453,10 +7717,10 @@ int main(int argc, char** argv) {
     std::error_code configEc;
     if (!fs::exists(configPath, configEc) && !configEc)
         writeConfig(configPath, i18n::language(), settings.theme,
-                    settings.highContrast);
+                    settings.highContrast, settings.animations);
 
     try {
-        App app(start, settings.theme, settings.highContrast);
+        App app(start, settings.theme, settings.highContrast, settings.animations);
         app.run();
     } catch (const std::exception& e) {
         endwin();

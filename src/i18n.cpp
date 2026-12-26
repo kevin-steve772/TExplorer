@@ -424,6 +424,7 @@ const Entry kEntries[] = {
     {Key::Settings, {"Settings", "设置", "設定", "设置（别乱点）"}},
     {Key::Theme, {"Theme", "主题", "主題", "皮肤"}},
     {Key::HighContrast, {"High contrast", "高对比度", "高對比度", "高对比度（给屏幕开灯）"}},
+    {Key::Animations, {"Animations", "动画效果", "動畫效果", "动画（省电模式可关）"}},
     {Key::ThemeDark, {"Dark", "深色", "深色", "深色（护眼模式，假的）"}},
     {Key::ThemeLight, {"Light", "浅色", "淺色", "浅色（亮度警告）"}},
     {Key::ThemeClassic, {"Classic", "经典", "經典", "经典（蓝屏复古风）"}},

@@ -215,6 +215,7 @@ enum class Key {
     Settings,
     Theme,
     HighContrast,
+    Animations,
     ThemeDark,
     ThemeLight,
     ThemeClassic,

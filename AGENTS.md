@@ -132,10 +132,30 @@ where.exe ninja
 - 对话框：`showDialog()`、`inputDialog()`、`popupMenu()`，各自是独立窗口和事件循环。
 - 搁置会话：`shelveSession()`、`saveSession()`、`restoreSession()`、`chooseSession()` 负责保存、
   恢复和选择会话；启动时先通过 `initBaseState()` 准备状态目录 / 回收站 / 侧边栏，再按需恢复会话。
-- 设置：`showSettings()` 提供语言 / 主题下拉框、高对比度开关以及帮助 / 关于入口；`applyTheme()`
-  应用配色，`saveSettings()` 写回 `config.json`。
+- 设置：`showSettings()` 提供语言 / 主题下拉框、高对比度和动画效果开关以及帮助 / 关于入口；
+  `applyTheme()` 应用配色，`saveSettings()` 写回 `config.json`；关闭动画时调用
+  `stopAnimations()` 立即结束进行中的过渡。
 - 多语言：切换语言后调用 `rebuildQuickItems()` 重建侧边栏；文本统一通过
   `i18n::tr()` / `i18n::tf()` 获取。
+
+### 界面动画
+
+`WindowAnimator`、`stopAnimations()`、`animationsRunning()`、`startSplitAnim()`、`PaneNode` 中的
+瞬态动画字段和 `computeLayout()` 中的侧栏缓动负责界面过渡：
+
+- `animations` 是全局设置，默认开启，保存在 `config.json`；关闭后调用 `stopAnimations()`
+  终止侧栏和分屏动画，后续窗口直接显示 / 关闭，不做过渡。
+- 单次过渡时长为 `kFxDurationMs = 180` 毫秒，使用 smoothstep 缓动；主循环在
+  `animationsRunning()` 为真时以 16ms 超时重绘。
+- `WindowAnimator` 用 `curscr` 保存窗口背后的背景，再通过 `copywin` 将内容切片绘制到临时窗口：
+  普通窗口 / 对话框从中心向上下展开、关闭时向中心收起；菜单（`popupMenu()`、`popupChoice()`）
+  传入 `topDown=true`，从顶部向下展开、关闭时向上收起。窗口关闭后必须恢复背景，不能留下残影。
+- 侧栏动画由 `sidebarCurrent` / `sidebarFrom` / `sidebarTo` 驱动，`computeLayout()` 按当前宽度
+  计算布局；`Ctrl+B` 等切换立即更新目标宽度。
+- 新分屏通过 `startSplitAnim()` 让新面板从边缘（上下分屏或左右分屏）挤开原面板，最终回到
+  `ratio` 比例；`PaneNode` 的动画字段仅用于渲染，不写入会话文件。
+- 拖拽标签、模态窗口和窗口绘制仍要遵守鼠标命中与悬停逻辑；动画期间不能丢失输入事件或改变
+  窗口坐标。
 
 ### 后台任务
 
@@ -154,7 +174,7 @@ where.exe ninja
 - `pollTasks()` 在 100ms 输入超时和每次输入后调用，通过 `TaskManager::snapshot()` /
   `runningCount()` 读取状态文件，推进旋转帧、刷新完成状态并在任务完成时刷新目录；
   `pollDirectory()` 同时轮询目录读取结果。
-- 主循环使用 `timeout(100)`，保证任务和目录读取运行期间仍能响应输入和动画。
+- 主循环在动画运行时使用 `timeout(16)`，否则使用 `timeout(100)`，保证任务、目录读取和动画响应。
 - `showTaskCenter()` 是独立窗口事件循环，使用 `wtimeout(win, 100)` 实时刷新任务快照；
   支持滚动、鼠标滚轮、关闭按钮和键盘导航。
 - `taskButtonRect` 由 `computeLayout()` 计算，`drawStatus()` 绘制；悬停签名使用 `90000`。
@@ -250,14 +270,15 @@ where.exe ninja
 - 英文单复数使用 `i18n::itemWord(n)`；中文可复用同一词。
 - 语言优先级：`--lang` > `TEXPLORER_LANG` > 可执行文件同目录的 `config.json` >
   `LC_ALL` / `LC_MESSAGES` / `LANG` > 简体中文。
-- `config.json` 保存 `language`、`theme`（`dark|light|classic`）和
-  `highContrast`；首次运行自动创建，设置面板修改后写回。
+- `config.json` 保存 `language`、`theme`（`dark|light|classic`）、`highContrast` 和
+  `animations`；首次运行自动创建，设置面板修改后写回。
   读写失败不应阻止启动，保存失败时给用户提示。
 - `plat::executableDir()` 用于定位可执行文件目录，不要把配置路径硬编码到源码。
 - 启动参数 `--lang en|zh|zh_TW|meme`；运行中通过动作菜单的“设置”面板切换语言。
 - 切换语言后调用 `rebuildQuickItems()` 和 `refresh()`，使侧边栏、表头、状态栏等立即更新。
 - 主题由 `Theme` 枚举和 `applyTheme()` 统一应用；不要在绘制代码里散落颜色值。
-- 设置面板的下拉框使用 `popupChoice()`，保持键盘、鼠标和悬停行为与动作菜单一致。
+- 设置面板的下拉框使用 `popupChoice()`，保持键盘、鼠标和悬停行为与动作菜单一致；设置面板最小尺寸为
+  `COLS >= 50 && LINES >= 18`，行高固定，动画开关位于高对比度与帮助之间。
 - `plat::userLocations()` / `rootLocations()` 的标签也使用 `i18n`，不要在平台层硬编码。
 - 不要用 `OK` 作为 `Key` 名称：curses 会定义同名宏，使用 `Key::Ok`。
 - 梗体中文包含刻意加入的 Linux 梗；调整文案时保留这种风格，不要改成正式翻译。
@@ -397,9 +418,11 @@ cmake --build build
    - 窄终端和窗口 resize
    - 中文、emoji、宽字符截断
    - 四种界面语言、`--lang`、`TEXPLORER_LANG` 和设置面板语言切换
-   - 设置面板的语言 / 主题下拉框、高对比度开关、帮助 / 关于和悬停 / 鼠标操作
+   - 设置面板的语言 / 主题下拉框、高对比度 / 动画开关、帮助 / 关于和悬停 / 鼠标操作
+   - 界面动画：导航窗格展开 / 收起、对话框 / 窗口从中心展开收起、菜单自上而下展开、
+     新分屏挤开原面板；关闭“动画效果”后即时切换且 `config.json` 写入 `animations: false`
    - 深色、浅色白底、经典初代配色和高对比度配色
-   - `config.json` 的读取、首次创建、语言 / 主题 / 高对比度写回和不可写时的失败提示
+   - `config.json` 的读取、首次创建、语言 / 主题 / 高对比度 / 动画设置写回和不可写时的失败提示
    - 窄终端下的设置面板
    - 回收站操作
    - 后台粘贴、移入回收站、永久删除、还原和清空回收站
