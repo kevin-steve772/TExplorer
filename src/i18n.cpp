@@ -437,6 +437,18 @@ const Entry kEntries[] = {
     {Key::ProcessStartFailed, {"Cannot start process", "无法启动进程", "無法啟動程序", "fork 失败，连 process 都不想生"}},
     {Key::NanoStartFailed, {"Cannot start nano", "无法启动 nano", "無法啟動 nano", "nano 离家出走了"}},
     {Key::NanoEdited, {"Edited %s with nano", "已用 nano 编辑 %s", "已用 nano 編輯 %s", "用 nano 编辑了 %s，Ctrl+O 救了世界"}},
+    {Key::TaskStartFailed, {"Could not start background task", "无法启动后台任务", "無法啟動背景工作", "后台任务没起来，fork 罢工了"}},
+    {Key::TaskRunnerLost, {"Task runner exited unexpectedly", "后台任务进程意外退出", "背景工作處理程序意外結束", "后台任务进程跑路了"}},
+    {Key::SessionChooserTitle, {"Shelved Sessions", "搁置的会话", "擱置的工作階段", "搁置的会话（终端版最小化）"}},
+    {Key::SessionChooserPrompt, {"Choose a shelved session to restore, or start a new session.", "选择要恢复的搁置会话，或新建会话。", "選擇要還原的擱置工作階段，或新增工作階段。", "挑一个搁置的会话继续，或者新建一个重新开始。"}},
+    {Key::ResumeSession, {"Restore Session", "恢复会话", "還原工作階段", "把会话捞回来"}},
+    {Key::NewSession, {"New Session", "新建会话", "新增工作階段", "开个新的"}},
+    {Key::SessionTabCount, {"%zu tabs", "%zu 个标签", "%zu 個分頁", "%zu 个标签在待机"}},
+    {Key::SessionTaskCount, {"%zu tasks", "%zu 个任务", "%zu 個任務", "%zu 个任务还活着"}},
+    {Key::SessionChooserHint, {"↑↓ Select  Enter Restore  Tab Buttons  Esc New Session", "↑↓ 选择  Enter 恢复  Tab 切换按钮  Esc 新建会话", "↑↓ 選擇  Enter 還原  Tab 切換按鈕  Esc 新增工作階段", "↑↓ 挑一个  Enter 捞回来  Tab 换按钮  Esc 开新的（摆烂也行）"}},
+    {Key::SessionRestored, {"Restored shelved session", "已恢复搁置会话", "已還原擱置工作階段", "搁置的会话已恢复，终端又回来了"}},
+    {Key::SessionRestoreFailed, {"Could not read the shelved session; starting a new session.", "无法读取搁置会话，已启动新会话。", "無法讀取擱置工作階段，已啟動新工作階段。", "搁置会话读不出来，只能开个新的了。"}},
+    {Key::SessionShelveFailed, {"Could not save the shelved session; TExplorer stays open.", "无法保存搁置会话，TExplorer 保持开启。", "無法儲存擱置工作階段，TExplorer 保持開啟。", "搁置会话没保存成功，先继续待着吧。"}},
 };
 
 std::string lowerAscii(const std::string& value) {

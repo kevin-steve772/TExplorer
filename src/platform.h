@@ -20,6 +20,10 @@ std::filesystem::path pathFromUtf8(const std::string& s);
 std::filesystem::path joinPath(const std::filesystem::path& dir,
                                const std::string& utf8Name);
 std::filesystem::path executableDir();
+std::filesystem::path executablePath();
+std::filesystem::path stateDir();
+
+bool spawnDetached(const std::vector<std::string>& args);
 
 bool localTime(std::time_t t, std::tm& out);
 int caseCmp(const char* a, const char* b);

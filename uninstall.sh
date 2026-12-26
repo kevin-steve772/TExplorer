@@ -12,12 +12,12 @@ usage() {
 用法: ./uninstall.sh [选项]
 
 卸载 TExplorer：删除 /bin/ 下的符号链接、~/.texplorer/ 中的程序，
-并在目录为空时删除 ~/.texplorer/。
+并在目录为空时删除 ~/.texplorer/；--purge 会同时清除配置、搁置会话和任务数据。
 
 选项:
   -h, --help          显示帮助
   -n, --name <name>   指定 /bin 下的链接名（默认 TExplorer）
-  -p, --purge         递归删除整个 ~/.texplorer/ 目录
+  -p, --purge         递归删除整个 ~/.texplorer/ 目录（含配置、会话和任务数据）
   -f, --force         即使链接指向其他位置，也强制删除 /bin 下的链接
 
 示例:

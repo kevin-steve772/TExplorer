@@ -42,10 +42,10 @@ if ($PurgeData) {
         Remove-Item -LiteralPath $config -Force
         Write-Host "Removed TExplorer config: $config"
     }
-    $trash = Join-Path $env:LOCALAPPDATA "TExplorer\Trash"
-    if (Test-Path -LiteralPath $trash) {
-        Remove-Item -LiteralPath $trash -Recurse -Force
-        Write-Host "Removed TExplorer trash data: $trash"
+    $state = Join-Path $env:LOCALAPPDATA "TExplorer"
+    if (Test-Path -LiteralPath $state) {
+        Remove-Item -LiteralPath $state -Recurse -Force
+        Write-Host "Removed TExplorer data: $state"
     }
 }
 

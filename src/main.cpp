@@ -50,6 +50,18 @@ static fs::path configFilePath() {
     return plat::executableDir() / "config.json";
 }
 
+static fs::path stateRootDir() {
+    return plat::stateDir();
+}
+
+static fs::path tasksDirPath() {
+    return stateRootDir() / "tasks";
+}
+
+static fs::path sessionsDirPath() {
+    return stateRootDir() / "sessions";
+}
+
 enum class Theme { Dark, Light, Classic };
 
 struct AppSettings {
@@ -858,6 +870,139 @@ static std::string uniqueTrashNameIn(const fs::path& files, const fs::path& info
     return filename + "." + std::to_string((long)std::time(nullptr));
 }
 
+class BinWriter {
+public:
+    explicit BinWriter(const fs::path& p) : out_(p, std::ios::binary | std::ios::trunc) {
+        ok_ = out_.good();
+    }
+
+    bool ok() const {
+        return ok_;
+    }
+
+    void bytes(const char* data, std::size_t n) {
+        if (!ok_)
+            return;
+        if (n > 0)
+            out_.write(data, (std::streamsize)n);
+        if (!out_)
+            ok_ = false;
+    }
+
+    void u8(uint8_t v) {
+        bytes(reinterpret_cast<const char*>(&v), 1);
+    }
+
+    void u32(uint32_t v) {
+        unsigned char b[4] = {(unsigned char)(v & 0xff), (unsigned char)((v >> 8) & 0xff),
+                              (unsigned char)((v >> 16) & 0xff),
+                              (unsigned char)((v >> 24) & 0xff)};
+        bytes(reinterpret_cast<const char*>(b), 4);
+    }
+
+    void u64(uint64_t v) {
+        for (int i = 0; i < 8; ++i)
+            u8((uint8_t)((v >> (i * 8)) & 0xff));
+    }
+
+    void boolean(bool v) {
+        u8(v ? 1 : 0);
+    }
+
+    void str(const std::string& s) {
+        u64((uint64_t)s.size());
+        bytes(s.data(), s.size());
+    }
+
+    void path(const fs::path& p) {
+        str(plat::pathToUtf8(p));
+    }
+
+private:
+    std::ofstream out_;
+    bool ok_ = false;
+};
+
+class BinReader {
+public:
+    explicit BinReader(const fs::path& p) : in_(p, std::ios::binary) {
+        ok_ = in_.good();
+    }
+
+    bool ok() const {
+        return ok_;
+    }
+
+    void bytes(char* data, std::size_t n) {
+        if (!ok_ || n == 0)
+            return;
+        in_.read(data, (std::streamsize)n);
+        if (!in_ || (std::size_t)in_.gcount() != n)
+            ok_ = false;
+    }
+
+    bool u8(uint8_t& v) {
+        char c = 0;
+        bytes(&c, 1);
+        if (!ok_)
+            return false;
+        v = (uint8_t)(unsigned char)c;
+        return true;
+    }
+
+    bool u32(uint32_t& v) {
+        unsigned char b[4] = {};
+        bytes(reinterpret_cast<char*>(b), 4);
+        if (!ok_)
+            return false;
+        v = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) |
+            ((uint32_t)b[3] << 24);
+        return true;
+    }
+
+    bool u64(uint64_t& v) {
+        v = 0;
+        for (int i = 0; i < 8; ++i) {
+            uint8_t b = 0;
+            if (!u8(b))
+                return false;
+            v |= ((uint64_t)b) << (i * 8);
+        }
+        return true;
+    }
+
+    bool boolean(bool& v) {
+        uint8_t b = 0;
+        if (!u8(b))
+            return false;
+        v = b != 0;
+        return true;
+    }
+
+    bool str(std::string& out) {
+        uint64_t n = 0;
+        if (!u64(n) || n > (uint64_t)64 * 1024 * 1024) {
+            ok_ = false;
+            return false;
+        }
+        out.assign((std::size_t)n, '\0');
+        bytes(out.empty() ? nullptr : &out[0], out.size());
+        return ok_;
+    }
+
+    bool path(fs::path& out) {
+        std::string s;
+        if (!str(s))
+            return false;
+        out = plat::pathFromUtf8(s);
+        return true;
+    }
+
+private:
+    std::ifstream in_;
+    bool ok_ = false;
+};
+
 enum class TaskState { Running, Done, Failed };
 enum class TaskKind { Paste, MoveToTrash, PermanentDelete, Restore, EmptyTrash };
 
@@ -873,121 +1018,602 @@ struct TaskInfo {
     std::string error;
 };
 
+struct TaskJobPlan {
+    fs::path src;
+    fs::path dst;
+    bool replace = false;
+};
+
+struct TaskJob {
+    TaskKind kind = TaskKind::Paste;
+    std::string title;
+    bool cut = false;
+    std::size_t skipped = 0;
+    std::size_t failed = 0;
+    std::vector<fs::path> items;
+    std::vector<TaskJobPlan> plan;
+    fs::path filesDir;
+    fs::path infoDir;
+    fs::path homeDir;
+};
+
+struct TaskRecord {
+    TaskInfo info;
+    fs::path statusPath;
+};
+
+static bool replaceFileAtomic(const fs::path& tmp, const fs::path& dst) {
+    std::error_code ec;
+    fs::rename(tmp, dst, ec);
+    if (!ec)
+        return true;
+    std::error_code ignore;
+    fs::remove(dst, ignore);
+    ec.clear();
+    fs::rename(tmp, dst, ec);
+    if (ec) {
+        fs::remove(tmp, ignore);
+        return false;
+    }
+    return true;
+}
+
+static bool writeTaskStatusFile(const fs::path& path, const TaskInfo& info) {
+    fs::path tmp = path;
+    tmp += ".tmp";
+    {
+        BinWriter w(tmp);
+        w.str("TEXTSK1");
+        w.u32((uint32_t)info.state);
+        w.u64((uint64_t)info.total);
+        w.u64((uint64_t)info.done);
+        w.u64((uint64_t)info.skipped);
+        w.u64((uint64_t)info.failed);
+        w.str(info.error);
+        if (!w.ok())
+            return false;
+    }
+    return replaceFileAtomic(tmp, path);
+}
+
+enum class StatusRead { Ok, Missing, Invalid };
+
+static StatusRead readTaskStatusFile(const fs::path& path, TaskInfo& info) {
+    std::error_code ec;
+    if (!fs::exists(path, ec))
+        return StatusRead::Missing;
+    BinReader r(path);
+    if (!r.ok())
+        return StatusRead::Invalid;
+    std::string magic;
+    uint32_t state = 0;
+    uint64_t total = 0, done = 0, skipped = 0, failed = 0;
+    std::string error;
+    if (!r.str(magic) || magic != "TEXTSK1" || !r.u32(state) || state > 2 ||
+        !r.u64(total) || !r.u64(done) || !r.u64(skipped) || !r.u64(failed) ||
+        !r.str(error))
+        return StatusRead::Invalid;
+    info.state = (TaskState)state;
+    info.total = (std::size_t)total;
+    info.done = (std::size_t)done;
+    info.skipped = (std::size_t)skipped;
+    info.failed = (std::size_t)failed;
+    info.error = error;
+    return StatusRead::Ok;
+}
+
+static bool writeTaskJobFile(const fs::path& path, const TaskJob& job) {
+    fs::path tmp = path;
+    tmp += ".tmp";
+    {
+        BinWriter w(tmp);
+        w.str("TEXTJOB1");
+        w.u32((uint32_t)job.kind);
+        w.str(job.title);
+        w.boolean(job.cut);
+        w.u64((uint64_t)job.skipped);
+        w.u64((uint64_t)job.failed);
+        w.path(job.filesDir);
+        w.path(job.infoDir);
+        w.path(job.homeDir);
+        w.u64((uint64_t)job.items.size());
+        for (const fs::path& p : job.items)
+            w.path(p);
+        w.u64((uint64_t)job.plan.size());
+        for (const TaskJobPlan& item : job.plan) {
+            w.path(item.src);
+            w.path(item.dst);
+            w.boolean(item.replace);
+        }
+        if (!w.ok())
+            return false;
+    }
+    return replaceFileAtomic(tmp, path);
+}
+
+static bool readTaskJobFile(const fs::path& path, TaskJob& job) {
+    BinReader r(path);
+    if (!r.ok())
+        return false;
+    std::string magic;
+    uint32_t kind = 0;
+    uint64_t skipped = 0, failed = 0;
+    if (!r.str(magic) || magic != "TEXTJOB1" || !r.u32(kind) || kind > 4 ||
+        !r.str(job.title) || !r.boolean(job.cut) || !r.u64(skipped) ||
+        !r.u64(failed) || !r.path(job.filesDir) || !r.path(job.infoDir) ||
+        !r.path(job.homeDir))
+        return false;
+    job.kind = (TaskKind)kind;
+    job.skipped = (std::size_t)skipped;
+    job.failed = (std::size_t)failed;
+    uint64_t count = 0;
+    if (!r.u64(count) || count > 10000000)
+        return false;
+    job.items.clear();
+    job.items.reserve((std::size_t)count);
+    for (uint64_t i = 0; i < count; ++i) {
+        fs::path p;
+        if (!r.path(p))
+            return false;
+        job.items.push_back(std::move(p));
+    }
+    if (!r.u64(count) || count > 10000000)
+        return false;
+    job.plan.clear();
+    job.plan.reserve((std::size_t)count);
+    for (uint64_t i = 0; i < count; ++i) {
+        TaskJobPlan item;
+        if (!r.path(item.src) || !r.path(item.dst) || !r.boolean(item.replace))
+            return false;
+        job.plan.push_back(std::move(item));
+    }
+    return r.ok();
+}
+
+struct ShelvedSession {
+    fs::path file;
+    std::time_t savedAt = 0;
+    std::string location;
+    std::size_t tabCount = 0;
+    std::size_t runningTasks = 0;
+};
+
+static bool readSessionMeta(const fs::path& path, ShelvedSession& out) {
+    BinReader r(path);
+    if (!r.ok())
+        return false;
+    std::string magic;
+    uint32_t version = 0;
+    uint64_t savedAt = 0, tabs = 0, tasks = 0;
+    std::string location;
+    if (!r.str(magic) || magic != "TEXTSES1" || !r.u32(version) || version != 2 ||
+        !r.u64(savedAt) || !r.str(location) || !r.u64(tabs) || !r.u64(tasks))
+        return false;
+    if (tabs == 0 || tabs > 10000 || tasks > 100000)
+        return false;
+    out.file = path;
+    out.savedAt = (std::time_t)savedAt;
+    out.location = location;
+    out.tabCount = (std::size_t)tabs;
+    out.runningTasks = (std::size_t)tasks;
+    return true;
+}
+
+static std::vector<ShelvedSession> listShelvedSessions() {
+    std::vector<ShelvedSession> out;
+    std::error_code ec;
+    fs::directory_iterator it(sessionsDirPath(), ec), end;
+    while (!ec && it != end) {
+        std::error_code e;
+        if (it->is_regular_file(e) && it->path().extension() == ".session") {
+            ShelvedSession meta;
+            if (readSessionMeta(it->path(), meta))
+                out.push_back(std::move(meta));
+        }
+        it.increment(ec);
+    }
+    std::sort(out.begin(), out.end(), [](const ShelvedSession& a, const ShelvedSession& b) {
+        if (a.savedAt != b.savedAt)
+            return a.savedAt > b.savedAt;
+        return plat::pathToUtf8(a.file) > plat::pathToUtf8(b.file);
+    });
+    return out;
+}
+
+static fs::path uniqueStateFile(const fs::path& dir, const std::string& tag, int id,
+                                const std::string& ext) {
+    long long now = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count();
+    std::string base = tag + "-" + std::to_string(now) + "-" + std::to_string(id);
+    for (int n = 1; n < 10000; ++n) {
+        std::string name = base + (n == 1 ? "" : "-" + std::to_string(n)) + ext;
+        fs::path p = plat::joinPath(dir, name);
+        std::error_code ec;
+        if (!fs::exists(p, ec))
+            return p;
+    }
+    return plat::joinPath(dir, base + "-" + std::to_string(std::time(nullptr)) + ext);
+}
+
 class TaskManager {
 public:
-    int start(TaskKind kind, const std::string& title,
-              std::function<void(int)> work) {
-        int id = 0;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            id = nextId_++;
-            TaskInfo info;
-            info.id = id;
-            info.kind = kind;
-            info.title = title;
-            tasks_.push_back(std::move(info));
-            running_++;
+    int startJob(TaskKind kind, const std::string& title, const TaskJob& job) {
+        int id = nextId_++;
+        TaskInfo info;
+        info.id = id;
+        info.kind = kind;
+        info.title = title;
+        if (kind == TaskKind::Paste)
+            info.total = job.plan.size();
+        else
+            info.total = job.items.size();
+        info.skipped = job.skipped;
+        info.failed = job.failed;
+
+        std::error_code ec;
+        fs::create_directories(tasksDirPath(), ec);
+        if (ec) {
+            info.state = TaskState::Failed;
+            info.error = i18n::tr(i18n::Key::TaskStartFailed);
+            entries_.push_back({info, fs::path()});
+            refresh_ = true;
+            return id;
         }
-        try {
-            workers_.emplace_back([this, id, work = std::move(work)]() mutable {
-                try {
-                    std::lock_guard<std::mutex> opLock(opMutex_);
-                    work(id);
-                } catch (const std::exception& e) {
-                    fail(id, e.what());
-                } catch (...) {
-                    fail(id, "unknown error");
-                }
-                finish(id);
-            });
-        } catch (const std::exception& e) {
-            fail(id, e.what());
-            finish(id);
+
+        fs::path jobPath = uniqueStateFile(tasksDirPath(), "job", id, ".job");
+        fs::path statusPath = uniqueStateFile(tasksDirPath(), "task", id, ".status");
+
+        if (!writeTaskStatusFile(statusPath, info) || !writeTaskJobFile(jobPath, job)) {
+            std::error_code ignore;
+            fs::remove(jobPath, ignore);
+            fs::remove(statusPath, ignore);
+            info.state = TaskState::Failed;
+            info.error = i18n::tr(i18n::Key::TaskStartFailed);
+            entries_.push_back({info, fs::path()});
+            refresh_ = true;
+            return id;
         }
+
+        std::vector<std::string> args;
+        args.push_back(plat::pathToUtf8(plat::executablePath()));
+        args.push_back("--task-runner");
+        args.push_back(plat::pathToUtf8(jobPath));
+        args.push_back(plat::pathToUtf8(statusPath));
+        if (!plat::spawnDetached(args)) {
+            std::error_code ignore;
+            fs::remove(jobPath, ignore);
+            fs::remove(statusPath, ignore);
+            info.state = TaskState::Failed;
+            info.error = i18n::tr(i18n::Key::TaskStartFailed);
+            writeTaskStatusFile(statusPath, info);
+        }
+        entries_.push_back({info, statusPath});
+        refresh_ = true;
         return id;
     }
 
-    std::vector<TaskInfo> snapshot() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return tasks_;
+    std::vector<TaskInfo> snapshot() {
+        pollStatus();
+        std::vector<TaskInfo> out;
+        out.reserve(entries_.size());
+        for (const Entry& e : entries_)
+            out.push_back(e.info);
+        return out;
     }
 
-    int runningCount() const {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return running_;
+    int runningCount() {
+        pollStatus();
+        int n = 0;
+        for (const Entry& e : entries_) {
+            if (e.info.state == TaskState::Running)
+                n++;
+        }
+        return n;
     }
 
     bool consumeRefresh() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        bool refresh = refresh_;
+        bool r = refresh_;
         refresh_ = false;
-        return refresh;
+        return r;
     }
 
-    void setTotal(int id, std::size_t total) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (TaskInfo& t : tasks_) {
-            if (t.id == id) {
-                t.total = total;
-                break;
-            }
-        }
+    void setKeepRunningOnExit(bool keep) {
+        keepOnExit_ = keep;
     }
 
-    void update(int id, std::size_t done, std::size_t skipped,
-                std::size_t failed) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (TaskInfo& t : tasks_) {
-            if (t.id == id) {
-                t.done = done;
-                t.skipped = skipped;
-                t.failed = failed;
-                break;
-            }
-        }
+    std::vector<TaskRecord> exportRecords() {
+        pollStatus();
+        std::vector<TaskRecord> out;
+        out.reserve(entries_.size());
+        for (const Entry& e : entries_)
+            out.push_back({e.info, e.statusPath});
+        return out;
     }
 
-    void finish(int id) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (TaskInfo& t : tasks_) {
-            if (t.id == id) {
-                if (t.state == TaskState::Running)
-                    t.state = TaskState::Done;
-                break;
-            }
+    void importRecords(const std::vector<TaskRecord>& records) {
+        entries_.clear();
+        nextId_ = 1;
+        refresh_ = false;
+        for (const TaskRecord& rec : records) {
+            Entry e;
+            e.info = rec.info;
+            e.statusPath = rec.statusPath;
+            if (e.info.id >= nextId_)
+                nextId_ = e.info.id + 1;
+            entries_.push_back(std::move(e));
         }
-        if (running_ > 0)
-            running_--;
-        refresh_ = true;
-    }
-
-    void fail(int id, const std::string& error) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        for (TaskInfo& t : tasks_) {
-            if (t.id == id) {
-                t.state = TaskState::Failed;
-                t.error = error;
-                break;
-            }
-        }
+        pollStatus();
     }
 
     ~TaskManager() {
-        for (std::thread& t : workers_) {
-            if (t.joinable())
-                t.join();
+        if (keepOnExit_)
+            return;
+        for (;;) {
+            pollStatus();
+            if (runningCount() == 0)
+                break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        }
+        std::error_code ec;
+        for (Entry& e : entries_) {
+            if (!e.statusPath.empty())
+                fs::remove(e.statusPath, ec);
+            ec.clear();
         }
     }
 
 private:
-    mutable std::mutex mutex_;
-    std::mutex opMutex_;
-    std::vector<TaskInfo> tasks_;
-    std::vector<std::thread> workers_;
+    struct Entry {
+        TaskInfo info;
+        fs::path statusPath;
+        int readFailures = 0;
+    };
+
+    void pollStatus() {
+        for (Entry& e : entries_) {
+            if (e.info.state != TaskState::Running || e.statusPath.empty())
+                continue;
+            StatusRead res = readTaskStatusFile(e.statusPath, e.info);
+            if (res == StatusRead::Ok) {
+                e.readFailures = 0;
+                if (e.info.state != TaskState::Running)
+                    refresh_ = true;
+            } else if (res == StatusRead::Invalid ||
+                       ++e.readFailures >= 5) {
+                e.info.state = TaskState::Failed;
+                e.info.error = i18n::tr(i18n::Key::TaskRunnerLost);
+                refresh_ = true;
+            }
+        }
+    }
+
+    std::vector<Entry> entries_;
     int nextId_ = 1;
-    int running_ = 0;
     bool refresh_ = false;
+    bool keepOnExit_ = false;
 };
+
+static int runTaskJob(const fs::path& jobPath, const fs::path& statusPath) {
+    TaskJob job;
+    if (!readTaskJobFile(jobPath, job)) {
+        TaskInfo info;
+        info.state = TaskState::Failed;
+        info.error = "invalid task job";
+        writeTaskStatusFile(statusPath, info);
+        std::error_code ignore;
+        fs::remove(jobPath, ignore);
+        return 1;
+    }
+    std::error_code ignore;
+    fs::remove(jobPath, ignore);
+
+    TaskInfo info;
+    info.kind = job.kind;
+    info.title = job.title;
+    info.total = job.kind == TaskKind::Paste ? job.plan.size() : job.items.size();
+    info.skipped = job.skipped;
+    info.failed = job.failed;
+    info.state = TaskState::Running;
+
+    auto publish = [&]() {
+        writeTaskStatusFile(statusPath, info);
+    };
+    publish();
+
+    try {
+        if (job.kind == TaskKind::Paste) {
+            std::size_t done = 0, skip = job.skipped, fail = job.failed;
+            for (const TaskJobPlan& item : job.plan) {
+                std::error_code ec;
+                if (item.replace) {
+                    fs::remove_all(item.dst, ec);
+                    if (ec) {
+                        fail++;
+                        info.done = done;
+                        info.skipped = skip;
+                        info.failed = fail;
+                        publish();
+                        continue;
+                    }
+                }
+                ec.clear();
+                if (job.cut) {
+                    fs::rename(item.src, item.dst, ec);
+                    if (ec) {
+                        ec.clear();
+                        fs::copy(item.src, item.dst,
+                                 fs::copy_options::recursive |
+                                     fs::copy_options::copy_symlinks,
+                                 ec);
+                        if (!ec) {
+                            std::error_code e2;
+                            fs::remove_all(item.src, e2);
+                            if (e2)
+                                ec = e2;
+                        }
+                    }
+                } else {
+                    fs::copy(item.src, item.dst,
+                             fs::copy_options::recursive |
+                                 fs::copy_options::copy_symlinks,
+                             ec);
+                }
+                if (ec)
+                    fail++;
+                else
+                    done++;
+                info.done = done;
+                info.skipped = skip;
+                info.failed = fail;
+                publish();
+            }
+        } else if (job.kind == TaskKind::MoveToTrash) {
+            std::error_code ec;
+            fs::create_directories(job.filesDir, ec);
+            ec.clear();
+            fs::create_directories(job.infoDir, ec);
+            std::size_t done = 0, fail = 0;
+            for (const fs::path& src : job.items) {
+                std::error_code e;
+                if (!fs::exists(src, e)) {
+                    fail++;
+                    info.done = done;
+                    info.failed = fail;
+                    publish();
+                    continue;
+                }
+                fs::path original = src;
+                std::error_code ae;
+                fs::path abs = fs::absolute(src, ae);
+                if (!ae)
+                    original = abs;
+                std::string name = uniqueTrashNameIn(
+                    job.filesDir, job.infoDir, plat::pathToUtf8(src.filename()));
+                fs::path dst = plat::joinPath(job.filesDir, name);
+                if (!movePath(src, dst, e)) {
+                    fail++;
+                    info.done = done;
+                    info.failed = fail;
+                    publish();
+                    continue;
+                }
+                fs::path infoPath = plat::joinPath(job.infoDir, name + ".trashinfo");
+                if (!writeTrashInfo(infoPath, original)) {
+                    std::error_code e2;
+                    movePath(dst, src, e2);
+                    fs::remove(infoPath, e2);
+                    fail++;
+                } else {
+                    done++;
+                }
+                info.done = done;
+                info.failed = fail;
+                publish();
+            }
+        } else if (job.kind == TaskKind::PermanentDelete) {
+            std::size_t done = 0, fail = 0;
+            for (const fs::path& p : job.items) {
+                std::error_code ec;
+                fs::remove_all(p, ec);
+                if (ec) {
+                    fail++;
+                } else {
+                    std::error_code e2;
+                    fs::remove(plat::joinPath(
+                                   job.infoDir,
+                                   plat::pathToUtf8(p.filename()) + ".trashinfo"),
+                               e2);
+                    done++;
+                }
+                info.done = done;
+                info.failed = fail;
+                publish();
+            }
+        } else if (job.kind == TaskKind::Restore) {
+            std::size_t done = 0, fail = 0;
+            for (const fs::path& src : job.items) {
+                std::string name = plat::pathToUtf8(src.filename());
+                fs::path infoPath = plat::joinPath(job.infoDir, name + ".trashinfo");
+                fs::path original;
+                if (!readTrashInfo(infoPath, original)) {
+                    fail++;
+                    info.done = done;
+                    info.failed = fail;
+                    publish();
+                    continue;
+                }
+                std::error_code ec;
+                fs::path parent = original.parent_path();
+                if (parent.empty())
+                    parent = original.root_path();
+                if (parent.empty())
+                    parent = job.homeDir;
+                fs::create_directories(parent, ec);
+                if (ec) {
+                    fail++;
+                    info.done = done;
+                    info.failed = fail;
+                    publish();
+                    continue;
+                }
+                fs::path dst = original;
+                if (fs::exists(dst, ec))
+                    dst = plat::joinPath(
+                        parent, uniqueNameInDir(parent, plat::pathToUtf8(original.filename())));
+                ec.clear();
+                if (!movePath(src, dst, ec)) {
+                    fail++;
+                    info.done = done;
+                    info.failed = fail;
+                    publish();
+                    continue;
+                }
+                std::error_code e2;
+                fs::remove(infoPath, e2);
+                done++;
+                info.done = done;
+                info.failed = fail;
+                publish();
+            }
+        } else if (job.kind == TaskKind::EmptyTrash) {
+            std::size_t done = 0, fail = 0;
+            auto clearDir = [&](const fs::path& dir) {
+                std::error_code ec;
+                fs::directory_iterator it(dir,
+                                         fs::directory_options::skip_permission_denied,
+                                         ec), end;
+                while (!ec && it != end) {
+                    std::error_code e;
+                    fs::remove_all(it->path(), e);
+                    if (e)
+                        fail++;
+                    else
+                        done++;
+                    it.increment(ec);
+                    info.done = done;
+                    info.failed = fail;
+                    publish();
+                }
+            };
+            clearDir(job.filesDir);
+            clearDir(job.infoDir);
+        }
+        info.state = TaskState::Done;
+        publish();
+        return 0;
+    } catch (const std::exception& e) {
+        info.state = TaskState::Failed;
+        info.error = e.what();
+        publish();
+        return 0;
+    } catch (...) {
+        info.state = TaskState::Failed;
+        info.error = "unknown error";
+        publish();
+        return 0;
+    }
+}
 
 static int dlgButtonW(const std::string& label) {
     return utf8Cols(label) + 4;
@@ -1467,6 +2093,7 @@ private:
     chtype attrChrome = A_REVERSE;
     chtype attrHover = A_BOLD;
     chtype attrSelHover = A_REVERSE | A_BOLD;
+    chtype attrCloseHover = A_REVERSE | A_BOLD;
     chtype attrTask = A_BOLD;
     chtype attrDrop = A_REVERSE;
     int mouseX = -1, mouseY = -1;
@@ -1510,7 +2137,7 @@ private:
     int activeTab = 0;
     std::vector<Btn> tabButtons;
     std::vector<Btn> tabCloseButtons;
-    Rect newTabRect, closeAppRect;
+    Rect newTabRect, minimizeAppRect, closeAppRect;
     std::vector<Rect> crumbRects;
     std::vector<fs::path> crumbPaths;
     std::vector<Rect> sidebarRects;
@@ -1526,6 +2153,7 @@ private:
     bool tabDragMoved = false;
     int addrX = 0, addrW = 0;
 
+    void initBaseState();
     void initState(const fs::path& start);
     void rebuildQuickItems();
     ViewState snapshotView() const;
@@ -1628,6 +2256,10 @@ private:
     void applyTheme();
     void showSettings();
     bool saveSettings();
+    bool saveSession(const fs::path& path);
+    bool restoreSession(const fs::path& path);
+    bool shelveSession();
+    int chooseSession(const std::vector<ShelvedSession>& sessions);
     std::string themeLabel() const;
     int popupChoice(const std::vector<std::string>& options, int current,
                     int px, int py);
@@ -1681,6 +2313,7 @@ void App::applyTheme() {
         attrChrome = A_REVERSE;
         attrHover = A_BOLD;
         attrSelHover = A_REVERSE | A_BOLD;
+        attrCloseHover = A_REVERSE | A_BOLD;
         attrTask = A_BOLD;
         attrDrop = A_REVERSE;
         if (highContrast) {
@@ -1701,10 +2334,12 @@ void App::applyTheme() {
             assume_default_colors(COLOR_WHITE, COLOR_BLACK);
         init_pair(1, COLOR_BLACK, COLOR_CYAN);
         init_pair(6, COLOR_WHITE, COLOR_BLUE);
+        init_pair(7, COLOR_WHITE, COLOR_RED);
         attrSel = COLOR_PAIR(1);
         attrChrome = A_REVERSE;
         attrHover = A_BOLD;
         attrSelHover = A_REVERSE | A_BOLD;
+        attrCloseHover = highContrast ? (COLOR_PAIR(7) | A_BOLD) : COLOR_PAIR(7);
         attrTask = A_BOLD;
         attrDrop = COLOR_PAIR(6);
         if (highContrast) {
@@ -1728,6 +2363,7 @@ void App::applyTheme() {
                 init_pair(4, 231, 21);
                 init_pair(5, 231, 21);
                 init_pair(6, 231, 21);
+                init_pair(7, 231, 196);
             } else {
                 init_pair(1, COLOR_WHITE, COLOR_BLACK);
                 init_pair(2, COLOR_BLACK, COLOR_WHITE);
@@ -1735,6 +2371,7 @@ void App::applyTheme() {
                 init_pair(4, COLOR_WHITE, COLOR_BLUE);
                 init_pair(5, COLOR_WHITE, COLOR_BLUE);
                 init_pair(6, COLOR_WHITE, COLOR_BLUE);
+                init_pair(7, COLOR_WHITE, COLOR_RED);
             }
         } else if (rich) {
             init_pair(1, 16, 231);
@@ -1743,6 +2380,7 @@ void App::applyTheme() {
             init_pair(4, 16, 231);
             init_pair(5, 24, 231);
             init_pair(6, 16, 153);
+            init_pair(7, 231, 160);
             reverseSelection = true;
         } else {
             init_pair(1, COLOR_BLACK, COLOR_WHITE);
@@ -1751,6 +2389,7 @@ void App::applyTheme() {
             init_pair(4, COLOR_BLACK, COLOR_WHITE);
             init_pair(5, COLOR_BLUE, COLOR_WHITE);
             init_pair(6, COLOR_BLACK, COLOR_CYAN);
+            init_pair(7, COLOR_WHITE, COLOR_RED);
             reverseSelection = true;
         }
     } else {
@@ -1768,6 +2407,7 @@ void App::applyTheme() {
                 init_pair(4, 16, 231);
                 init_pair(5, 16, 51);
                 init_pair(6, 231, 21);
+                init_pair(7, 231, 196);
             } else {
                 init_pair(1, COLOR_BLACK, COLOR_YELLOW);
                 init_pair(2, COLOR_WHITE, COLOR_BLACK);
@@ -1775,6 +2415,7 @@ void App::applyTheme() {
                 init_pair(4, COLOR_BLACK, COLOR_WHITE);
                 init_pair(5, COLOR_BLACK, COLOR_CYAN);
                 init_pair(6, COLOR_WHITE, COLOR_BLUE);
+                init_pair(7, COLOR_WHITE, COLOR_RED);
             }
         } else if (rich) {
             init_pair(1, 255, 239);
@@ -1783,6 +2424,7 @@ void App::applyTheme() {
             init_pair(4, 255, 240);
             init_pair(5, 117, 236);
             init_pair(6, 255, 24);
+            init_pair(7, 231, 160);
         } else {
             init_pair(1, COLOR_WHITE, COLOR_BLACK);
             init_pair(2, COLOR_WHITE, COLOR_BLACK);
@@ -1790,6 +2432,7 @@ void App::applyTheme() {
             init_pair(4, COLOR_WHITE, COLOR_BLUE);
             init_pair(5, COLOR_CYAN, COLOR_BLACK);
             init_pair(6, COLOR_WHITE, COLOR_BLUE);
+            init_pair(7, COLOR_WHITE, COLOR_RED);
             reverseSelection = true;
         }
     }
@@ -1800,6 +2443,7 @@ void App::applyTheme() {
     attrSelHover = COLOR_PAIR(4);
     attrTask = COLOR_PAIR(5) | A_BOLD;
     attrDrop = COLOR_PAIR(6);
+    attrCloseHover = COLOR_PAIR(7);
 
     if (reverseSelection) {
         attrSel |= A_REVERSE | A_BOLD;
@@ -1813,7 +2457,630 @@ void App::applyTheme() {
         attrSelHover |= A_BOLD;
         attrTask |= A_BOLD;
         attrDrop |= A_BOLD;
+        attrCloseHover |= A_BOLD;
     }
+}
+
+bool App::saveSession(const fs::path& path) {
+    if (tabs.empty() || activeTab < 0 || activeTab >= (int)tabs.size())
+        return false;
+    int savedActiveTab = activeTab;
+    saveActiveTabWorkspace();
+    auto fail = [&]() {
+        loadTabWorkspace(savedActiveTab);
+        return false;
+    };
+
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    if (ec)
+        return fail();
+
+    auto writeView = [](BinWriter& w, const ViewState& v) {
+        w.path(v.current);
+        w.u64((uint64_t)v.history.size());
+        for (const fs::path& p : v.history)
+            w.path(p);
+        w.u32((uint32_t)v.histPos);
+        w.u64((uint64_t)v.selected.size());
+        for (const std::string& name : v.selected)
+            w.str(name);
+        w.u32((uint32_t)v.cursor);
+        w.u32((uint32_t)v.scroll);
+        w.u32((uint32_t)v.anchor);
+        w.u32((uint32_t)v.sortKey);
+        w.boolean(v.sortAsc);
+    };
+
+    std::function<void(BinWriter&, const PaneNode*)> writeNode =
+        [&](BinWriter& w, const PaneNode* n) {
+            w.boolean(n != nullptr);
+            if (!n)
+                return;
+            w.u32(n->pane < 0 ? 0xffffffffu : (uint32_t)n->pane);
+            w.boolean(n->splitX);
+            w.u32((uint32_t)n->ratio);
+            writeNode(w, n->first.get());
+            writeNode(w, n->second.get());
+        };
+
+    auto writeEntryList = [&](BinWriter& w, const std::vector<Entry>& list) {
+        w.u64((uint64_t)list.size());
+        for (const Entry& e : list) {
+            w.str(e.name);
+            w.path(e.path);
+            w.boolean(e.isDir);
+            w.boolean(e.isLink);
+            w.u64((uint64_t)e.size);
+            w.u64((uint64_t)e.mtime);
+            w.str(e.type);
+        }
+    };
+
+    std::vector<TaskRecord> records = taskManager.exportRecords();
+    std::size_t runningTasks = 0;
+    for (const TaskRecord& rec : records) {
+        if (rec.info.state == TaskState::Running)
+            runningTasks++;
+    }
+
+    std::time_t now = std::time(nullptr);
+    std::string location = plat::pathToUtf8(tabs[(std::size_t)savedActiveTab].current);
+    if (location.empty())
+        location = plat::pathToUtf8(current);
+
+    fs::path tmp = path;
+    tmp += ".tmp";
+    {
+        BinWriter w(tmp);
+        w.str("TEXTSES1");
+        w.u32(2);
+        w.u64((uint64_t)now);
+        w.str(location);
+        w.u64((uint64_t)tabs.size());
+        w.u64((uint64_t)runningTasks);
+
+        w.boolean(showHidden);
+        w.boolean(showSidebar);
+        w.boolean(clipboardCut);
+        w.u64((uint64_t)clipboard.size());
+        for (const fs::path& p : clipboard)
+            w.path(p);
+        w.str(searchQuery);
+        w.u32((uint32_t)savedActiveTab);
+
+        w.u64((uint64_t)records.size());
+        for (const TaskRecord& rec : records) {
+            const TaskInfo& info = rec.info;
+            w.u32((uint32_t)info.id);
+            w.u32((uint32_t)info.kind);
+            w.str(info.title);
+            w.u32((uint32_t)info.state);
+            w.u64((uint64_t)info.total);
+            w.u64((uint64_t)info.done);
+            w.u64((uint64_t)info.skipped);
+            w.u64((uint64_t)info.failed);
+            w.str(info.error);
+            w.path(rec.statusPath);
+        }
+
+        w.u64((uint64_t)tabs.size());
+        for (const TabState& tab : tabs) {
+            writeView(w, static_cast<const ViewState&>(tab));
+            w.boolean(tab.saved != nullptr);
+            if (!tab.saved)
+                continue;
+            const Workspace& ws = *tab.saved;
+            writeNode(w, ws.root.get());
+            w.u64((uint64_t)ws.panes.size());
+            for (const PaneState& ps : ws.panes) {
+                w.boolean(ps.alive);
+                writeView(w, ps.view);
+                writeEntryList(w, ps.allEntries);
+                writeEntryList(w, ps.entries);
+            }
+            w.u32((uint32_t)ws.activePane);
+            w.u32((uint32_t)ws.paneCount);
+        }
+        if (!w.ok()) {
+            std::error_code ignore;
+            fs::remove(tmp, ignore);
+            return fail();
+        }
+    }
+    if (!replaceFileAtomic(tmp, path))
+        return fail();
+    return true;
+}
+
+bool App::restoreSession(const fs::path& path) {
+    BinReader r(path);
+    if (!r.ok())
+        return false;
+    std::string magic;
+    uint32_t version = 0;
+    uint64_t savedAt = 0, headerTabs = 0, headerRunning = 0;
+    std::string location;
+    if (!r.str(magic) || magic != "TEXTSES1" || !r.u32(version) || version != 2 ||
+        !r.u64(savedAt) || !r.str(location) || !r.u64(headerTabs) ||
+        !r.u64(headerRunning) || headerTabs == 0 || headerTabs > 10000 ||
+        headerRunning > 100000)
+        return false;
+    (void)savedAt;
+
+    bool newShowHidden = false, newShowSidebar = true, newClipboardCut = false;
+    if (!r.boolean(newShowHidden) || !r.boolean(newShowSidebar) ||
+        !r.boolean(newClipboardCut))
+        return false;
+    uint64_t clipboardCount = 0;
+    if (!r.u64(clipboardCount) || clipboardCount > 100000)
+        return false;
+    std::vector<fs::path> newClipboard;
+    newClipboard.reserve((std::size_t)clipboardCount);
+    for (uint64_t i = 0; i < clipboardCount; ++i) {
+        fs::path p;
+        if (!r.path(p))
+            return false;
+        newClipboard.push_back(std::move(p));
+    }
+    std::string newSearchQuery;
+    if (!r.str(newSearchQuery) || newSearchQuery.size() > 200000)
+        return false;
+    uint32_t newActiveTab = 0;
+    if (!r.u32(newActiveTab))
+        return false;
+
+    uint64_t taskCount = 0;
+    if (!r.u64(taskCount) || taskCount > 100000)
+        return false;
+    std::vector<TaskRecord> newTasks;
+    newTasks.reserve((std::size_t)taskCount);
+    for (uint64_t i = 0; i < taskCount; ++i) {
+        uint32_t id = 0, kind = 0, state = 0;
+        uint64_t total = 0, done = 0, skipped = 0, failed = 0;
+        std::string title, error;
+        fs::path statusPath;
+        if (!r.u32(id) || !r.u32(kind) || kind > 4 || !r.str(title) ||
+            !r.u32(state) || state > 2 || !r.u64(total) || !r.u64(done) ||
+            !r.u64(skipped) || !r.u64(failed) || !r.str(error) ||
+            !r.path(statusPath))
+            return false;
+        TaskRecord rec;
+        rec.info.id = (int)id;
+        rec.info.kind = (TaskKind)kind;
+        rec.info.title = std::move(title);
+        rec.info.state = (TaskState)state;
+        rec.info.total = (std::size_t)total;
+        rec.info.done = (std::size_t)done;
+        rec.info.skipped = (std::size_t)skipped;
+        rec.info.failed = (std::size_t)failed;
+        rec.info.error = std::move(error);
+        rec.statusPath = std::move(statusPath);
+        newTasks.push_back(std::move(rec));
+    }
+
+    auto normalizeView = [](ViewState& v) {
+        if (v.history.empty()) {
+            v.history.push_back(v.current);
+            v.histPos = 0;
+        }
+        v.histPos = std::clamp(v.histPos, 0, (int)v.history.size() - 1);
+        v.cursor = std::max(0, v.cursor);
+        v.scroll = std::max(0, v.scroll);
+        v.anchor = std::max(0, v.anchor);
+        int sk = (int)v.sortKey;
+        if (sk < 0 || sk > 3)
+            v.sortKey = SortKey::Name;
+    };
+
+    auto readView = [&](ViewState& v) -> bool {
+        if (!r.path(v.current))
+            return false;
+        uint64_t histCount = 0;
+        if (!r.u64(histCount) || histCount > 100000)
+            return false;
+        v.history.clear();
+        v.history.reserve((std::size_t)histCount);
+        for (uint64_t i = 0; i < histCount; ++i) {
+            fs::path p;
+            if (!r.path(p))
+                return false;
+            v.history.push_back(std::move(p));
+        }
+        uint32_t histPos = 0, cursor = 0, scroll = 0, anchor = 0, sortKey = 0;
+        uint64_t selCount = 0;
+        if (!r.u32(histPos))
+            return false;
+        if (!r.u64(selCount) || selCount > 100000)
+            return false;
+        v.selected.clear();
+        for (uint64_t i = 0; i < selCount; ++i) {
+            std::string name;
+            if (!r.str(name))
+                return false;
+            v.selected.insert(std::move(name));
+        }
+        if (!r.u32(cursor) || !r.u32(scroll) || !r.u32(anchor) ||
+            !r.u32(sortKey) || sortKey > 3 || !r.boolean(v.sortAsc))
+            return false;
+        v.histPos = (int)histPos;
+        v.cursor = (int)cursor;
+        v.scroll = (int)scroll;
+        v.anchor = (int)anchor;
+        v.sortKey = (SortKey)sortKey;
+        normalizeView(v);
+        return true;
+    };
+
+    std::function<bool(std::unique_ptr<PaneNode>&, int)> readNode =
+        [&](std::unique_ptr<PaneNode>& node, int depth) -> bool {
+            bool has = false;
+            if (!r.boolean(has))
+                return false;
+            if (!has) {
+                node.reset();
+                return true;
+            }
+            if (depth > 128)
+                return false;
+            uint32_t pane = 0, ratio = 0;
+            bool splitX = false;
+            if (!r.u32(pane) || !r.boolean(splitX) || !r.u32(ratio))
+                return false;
+            node = std::make_unique<PaneNode>();
+            node->pane = pane == 0xffffffffu ? -1 : (int)pane;
+            node->splitX = splitX;
+            node->ratio = (ratio > 0 && ratio < 100) ? (int)ratio : 50;
+            if (!readNode(node->first, depth + 1) ||
+                !readNode(node->second, depth + 1))
+                return false;
+            return true;
+        };
+
+    auto readEntryList = [&](std::vector<Entry>& list) -> bool {
+        uint64_t count = 0;
+        if (!r.u64(count) || count > 5000000)
+            return false;
+        list.clear();
+        list.reserve((std::size_t)std::min<uint64_t>(count, 100000));
+        for (uint64_t i = 0; i < count; ++i) {
+            Entry e;
+            uint64_t size = 0, mtime = 0;
+            if (!r.str(e.name) || !r.path(e.path) || !r.boolean(e.isDir) ||
+                !r.boolean(e.isLink) || !r.u64(size) || !r.u64(mtime) ||
+                !r.str(e.type))
+                return false;
+            e.size = (uintmax_t)size;
+            e.mtime = (std::time_t)mtime;
+            list.push_back(std::move(e));
+        }
+        return true;
+    };
+
+    auto readWorkspace = [&](std::unique_ptr<Workspace>& out) -> bool {
+        auto ws = std::make_unique<Workspace>();
+        if (!readNode(ws->root, 0))
+            return false;
+        uint64_t paneCount = 0;
+        if (!r.u64(paneCount) || paneCount == 0 || paneCount > 10000)
+            return false;
+        ws->panes.resize((std::size_t)paneCount);
+        for (PaneState& ps : ws->panes) {
+            if (!r.boolean(ps.alive) || !readView(ps.view) ||
+                !readEntryList(ps.allEntries) || !readEntryList(ps.entries))
+                return false;
+            ps.loading = false;
+        }
+        uint32_t activePane = 0, storedCount = 0;
+        if (!r.u32(activePane) || !r.u32(storedCount))
+            return false;
+        std::set<int> leaves;
+        std::function<bool(const PaneNode*)> validateNode = [&](const PaneNode* n) -> bool {
+            if (!n)
+                return false;
+            if (n->isLeaf()) {
+                if (n->first || n->second)
+                    return false;
+                int id = n->pane;
+                if (id < 0 || id >= (int)ws->panes.size() || !ws->panes[(std::size_t)id].alive)
+                    return false;
+                if (!leaves.insert(id).second)
+                    return false;
+                return true;
+            }
+            if (n->pane != -1 || !n->first || !n->second)
+                return false;
+            return validateNode(n->first.get()) && validateNode(n->second.get());
+        };
+        if (!ws->root || !validateNode(ws->root.get()) || leaves.empty())
+            return false;
+        for (std::size_t i = 0; i < ws->panes.size(); ++i) {
+            if (ws->panes[i].alive != (leaves.count((int)i) > 0))
+                return false;
+        }
+        ws->activePane = (int)activePane;
+        if (ws->activePane < 0 || ws->activePane >= (int)ws->panes.size() ||
+            !ws->panes[(std::size_t)ws->activePane].alive)
+            ws->activePane = *leaves.begin();
+        ws->paneCount = (int)leaves.size();
+        out = std::move(ws);
+        return true;
+    };
+
+    uint64_t tabCount = 0;
+    if (!r.u64(tabCount) || tabCount != headerTabs || tabCount == 0 ||
+        tabCount > 10000)
+        return false;
+    std::vector<TabState> newTabs;
+    newTabs.reserve((std::size_t)tabCount);
+    for (uint64_t i = 0; i < tabCount; ++i) {
+        TabState tab;
+        if (!readView(static_cast<ViewState&>(tab)))
+            return false;
+        bool hasSaved = false;
+        if (!r.boolean(hasSaved))
+            return false;
+        if (hasSaved && !readWorkspace(tab.saved))
+            return false;
+        newTabs.push_back(std::move(tab));
+    }
+    if (!r.ok() || (std::size_t)newActiveTab >= newTabs.size())
+        return false;
+
+    tabs = std::move(newTabs);
+    showHidden = newShowHidden;
+    showSidebar = newShowSidebar;
+    clipboard = std::move(newClipboard);
+    clipboardCut = newClipboardCut;
+    taskManager.importRecords(newTasks);
+    notifiedTasks.clear();
+    for (const TaskRecord& rec : newTasks) {
+        if (rec.info.state != TaskState::Running)
+            notifiedTasks.insert(rec.info.id);
+    }
+    activeTab = -1;
+    loadTabWorkspace((int)newActiveTab);
+    searchQuery = newSearchQuery;
+    searchCursor = searchQuery.size();
+    searchEditing = false;
+    searchActive = false;
+    searchBuf.clear();
+    pathEditing = false;
+    pathInput.clear();
+    pathCursor = 0;
+    pendingSelectName.clear();
+    setStatus(i18n::tr(i18n::Key::SessionRestored));
+    std::error_code ec;
+    fs::remove(path, ec);
+    return true;
+}
+
+bool App::shelveSession() {
+    if (tabs.empty())
+        return false;
+    std::error_code ec;
+    fs::create_directories(sessionsDirPath(), ec);
+    if (ec) {
+        infoDialog(i18n::tr(i18n::Key::SessionChooserTitle),
+                   {i18n::tr(i18n::Key::SessionShelveFailed)});
+        return false;
+    }
+    fs::path file = uniqueStateFile(sessionsDirPath(), "session", 0, ".session");
+    if (!saveSession(file)) {
+        infoDialog(i18n::tr(i18n::Key::SessionChooserTitle),
+                   {i18n::tr(i18n::Key::SessionShelveFailed)});
+        return false;
+    }
+    taskManager.setKeepRunningOnExit(true);
+    shouldQuit = true;
+    return true;
+}
+
+int App::chooseSession(const std::vector<ShelvedSession>& sessions) {
+    if (sessions.empty())
+        return -1;
+    if (COLS < 40 || LINES < 8)
+        return -1;
+
+    int w = std::min(COLS - 4, 76);
+    int listRows = std::min((int)sessions.size(), 8);
+    int h = std::min(LINES - 2, std::max(8, listRows + 5));
+    int listH = std::max(1, h - 5);
+    int y = (LINES - h) / 2;
+    int x = (COLS - w) / 2;
+    WINDOW* win = newwin(h, w, y, x);
+    if (!win)
+        return -1;
+    keypad(win, TRUE);
+    wtimeout(win, -1);
+
+    std::string resumeLabel = i18n::tr(i18n::Key::ResumeSession);
+    std::string newLabel = i18n::tr(i18n::Key::NewSession);
+    int bw1 = dlgButtonW(resumeLabel);
+    int bw2 = dlgButtonW(newLabel);
+    int gap = 2;
+    int bx1 = std::max(2, (w - (bw1 + bw2 + gap)) / 2);
+    int bx2 = bx1 + bw1 + gap;
+    int by = h - 2;
+
+    int selected = 0;
+    int scroll = 0;
+    int buttonFocus = -1;
+    int mouseY = -1, mouseX = -1;
+    bool mouseValid = false;
+    int result = -1;
+    bool close = false;
+
+    auto clampView = [&]() {
+        scroll = std::clamp(scroll, 0, std::max(0, (int)sessions.size() - listH));
+        if (selected < scroll)
+            scroll = selected;
+        if (selected >= scroll + listH)
+            scroll = selected - listH + 1;
+        scroll = std::clamp(scroll, 0, std::max(0, (int)sessions.size() - listH));
+    };
+
+    while (result < 0 && !close) {
+        clampView();
+        werase(win);
+        box(win, 0, 0);
+        wput(win, 0, 2, std::max(0, w - 4),
+             " " + i18n::tr(i18n::Key::SessionChooserTitle) + " ", A_BOLD);
+        wput(win, 1, 2, std::max(0, w - 4),
+             i18n::tr(i18n::Key::SessionChooserPrompt), A_NORMAL);
+
+        int hoverRow = -1;
+        int hoverBtn = -1;
+        if (mouseValid) {
+            if (mouseY >= 2 && mouseY < 2 + listH && mouseX >= 1 && mouseX < w - 1) {
+                int idx = scroll + (mouseY - 2);
+                if (idx >= 0 && idx < (int)sessions.size())
+                    hoverRow = idx;
+            }
+            if (mouseY == by) {
+                if (mouseX >= bx1 && mouseX < bx1 + bw1)
+                    hoverBtn = 0;
+                else if (mouseX >= bx2 && mouseX < bx2 + bw2)
+                    hoverBtn = 1;
+            }
+        }
+
+        for (int row = 0; row < listH; ++row) {
+            int idx = scroll + row;
+            if (idx >= (int)sessions.size())
+                break;
+            const ShelvedSession& s = sessions[(std::size_t)idx];
+            std::tm tm{};
+            char timeBuf[64] = "";
+            if (plat::localTime(s.savedAt, tm))
+                std::strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%d %H:%M", &tm);
+            std::string meta = timeBuf;
+            if (!meta.empty())
+                meta += "  ";
+            meta += sanitize(s.location);
+            meta += "  (";
+            meta += i18n::tf(i18n::Key::SessionTabCount, s.tabCount);
+            if (s.runningTasks > 0) {
+                meta += ", ";
+                meta += i18n::tf(i18n::Key::SessionTaskCount, s.runningTasks);
+            }
+            meta += ")";
+
+            chtype attr = A_NORMAL;
+            if (idx == selected)
+                attr = (hoverRow == idx ? attrSelHover : attrSel) | A_BOLD;
+            else if (hoverRow == idx)
+                attr = attrHover | A_BOLD;
+            if (idx == selected || hoverRow == idx)
+                wput(win, 2 + row, 1, w - 2, "", attr);
+            wput(win, 2 + row, 1, w - 2, "  " + meta, attr);
+        }
+        if (scroll > 0)
+            mvwaddch(win, 2, w - 2, ACS_UARROW);
+        if (scroll + listH < (int)sessions.size())
+            mvwaddch(win, 2 + listH - 1, w - 2, ACS_DARROW);
+        wput(win, h - 3, 2, std::max(0, w - 4),
+             i18n::tr(i18n::Key::SessionChooserHint), A_DIM);
+
+        drawDlgButton(win, by, bx1, resumeLabel, true,
+                      hoverBtn == 0 || buttonFocus == 0, attrHover, attrSelHover);
+        drawDlgButton(win, by, bx2, newLabel, false,
+                      hoverBtn == 1 || buttonFocus == 1, attrHover, attrSelHover);
+        wrefresh(win);
+
+        wint_t wc = 0;
+        int r = wget_wch(win, &wc);
+        if (r == ERR)
+            break;
+        if (r == KEY_CODE_YES) {
+            if (wc == KEY_MOUSE) {
+                MEVENT ev;
+                if (getmouse(&ev) == OK) {
+                    if (ev.bstate & REPORT_MOUSE_POSITION) {
+                        mouseValid = true;
+                        mouseY = ev.y - y;
+                        mouseX = ev.x - x;
+                    } else if (ev.bstate &
+                               (BUTTON1_PRESSED | BUTTON1_CLICKED |
+                                BUTTON1_DOUBLE_CLICKED)) {
+                        int ly = ev.y - y;
+                        int lx = ev.x - x;
+                        bool doubled = (ev.bstate & BUTTON1_DOUBLE_CLICKED) != 0;
+                        if (ly >= 2 && ly < 2 + listH && lx >= 1 && lx < w - 1) {
+                            int idx = scroll + (ly - 2);
+                            if (idx >= 0 && idx < (int)sessions.size()) {
+                                selected = idx;
+                                buttonFocus = -1;
+                                if (doubled)
+                                    result = selected;
+                            }
+                        } else if (ly == by && lx >= bx1 && lx < bx1 + bw1) {
+                            result = selected;
+                        } else if (ly == by && lx >= bx2 && lx < bx2 + bw2) {
+                            close = true;
+                        } else {
+                            close = true;
+                        }
+                    }
+                }
+            } else if (wc == KEY_UP) {
+                selected = (selected - 1 + (int)sessions.size()) % (int)sessions.size();
+                buttonFocus = -1;
+            } else if (wc == KEY_DOWN) {
+                selected = (selected + 1) % (int)sessions.size();
+                buttonFocus = -1;
+            } else if (wc == KEY_HOME) {
+                selected = 0;
+                buttonFocus = -1;
+            } else if (wc == KEY_END) {
+                selected = (int)sessions.size() - 1;
+                buttonFocus = -1;
+            } else if (wc == KEY_LEFT || wc == KEY_RIGHT) {
+                if (buttonFocus >= 0)
+                    buttonFocus = buttonFocus == 0 ? 1 : 0;
+            } else if (wc == KEY_BTAB) {
+                if (buttonFocus > 0)
+                    buttonFocus--;
+                else if (buttonFocus == 0)
+                    buttonFocus = -1;
+                else
+                    buttonFocus = 1;
+            } else if (wc == KEY_ENTER) {
+                if (buttonFocus == 1) {
+                    close = true;
+                } else if (buttonFocus == 0) {
+                    result = selected;
+                } else {
+                    result = selected;
+                }
+            } else if (wc == KEY_RESIZE) {
+                close = true;
+            }
+        } else {
+            if (wc == 27) {
+                close = true;
+            } else if (wc == '\t') {
+                if (buttonFocus < 0)
+                    buttonFocus = 0;
+                else if (buttonFocus == 0)
+                    buttonFocus = 1;
+                else
+                    buttonFocus = -1;
+            } else if (wc == '\n' || wc == '\r') {
+                if (buttonFocus == 1) {
+                    close = true;
+                } else if (buttonFocus == 0) {
+                    result = selected;
+                } else {
+                    result = selected;
+                }
+            } else if (wc == 'n' || wc == 'N') {
+                close = true;
+            }
+        }
+    }
+    delwin(win);
+    return result;
 }
 
 void App::run() {
@@ -1835,11 +3102,23 @@ void App::run() {
     enableMouseMotion();
     timeout(100);
 
-    initState(startPath);
-    TabState firstTab;
-    static_cast<ViewState&>(firstTab) = snapshotView();
-    tabs.push_back(std::move(firstTab));
-    activeTab = 0;
+    initBaseState();
+    std::vector<ShelvedSession> shelved = listShelvedSessions();
+    int choice = shelved.empty() ? -1 : chooseSession(shelved);
+    bool attemptedRestore = choice >= 0 && choice < (int)shelved.size();
+    bool restored = attemptedRestore &&
+                    restoreSession(shelved[(std::size_t)choice].file);
+    if (!restored) {
+        initState(startPath);
+        TabState firstTab;
+        static_cast<ViewState&>(firstTab) = snapshotView();
+        tabs.push_back(std::move(firstTab));
+        activeTab = 0;
+        if (attemptedRestore) {
+            infoDialog(i18n::tr(i18n::Key::SessionChooserTitle),
+                       {i18n::tr(i18n::Key::SessionRestoreFailed)});
+        }
+    }
     draw();
 
     bool running = true;
@@ -1912,6 +3191,11 @@ void App::initState(const fs::path& start) {
     paneCount = 1;
     splitShown = false;
 
+    initBaseState();
+    refresh(true);
+}
+
+void App::initBaseState() {
     fs::path trashBase = plat::trashBaseDir();
     trashFiles = trashBase / "files";
     trashInfo = trashBase / "info";
@@ -1919,9 +3203,7 @@ void App::initState(const fs::path& start) {
     fs::create_directories(trashFiles, tec);
     tec.clear();
     fs::create_directories(trashInfo, tec);
-
     rebuildQuickItems();
-    refresh(true);
 }
 
 void App::rebuildQuickItems() {
@@ -2066,6 +3348,8 @@ void App::computeLayout() {
 }
 
 int App::hoverSignature(int x, int y) const {
+    if (minimizeAppRect.contains(y, x))
+        return 2;
     if (closeAppRect.contains(y, x))
         return 1;
     for (int id = 1; id < (int)panes.size(); ++id) {
@@ -2604,13 +3888,17 @@ void App::drawTabs() {
     tabButtons.clear();
     tabCloseButtons.clear();
     newTabRect = Rect{};
+    minimizeAppRect = Rect{toolbarY, COLS - 6, 1, 3};
     closeAppRect = Rect{toolbarY, COLS - 3, 1, 3};
     wput(stdscr, toolbarY, 0, COLS, "", attrChrome);
+    bool minAppHover = mouseHover() && minimizeAppRect.contains(mouseY, mouseX);
+    wput(stdscr, toolbarY, COLS - 6, 3, " - ",
+         minAppHover ? (attrHover | A_BOLD) : (attrChrome | A_BOLD));
     bool closeAppHover = mouseHover() && closeAppRect.contains(mouseY, mouseX);
     wput(stdscr, toolbarY, COLS - 3, 3, " × ",
-         closeAppHover ? (attrHover | A_BOLD) : (attrChrome | A_BOLD));
+         closeAppHover ? attrCloseHover : (attrChrome | A_BOLD));
 
-    int limit = std::max(0, COLS - 4);
+    int limit = std::max(0, COLS - 7);
     std::vector<std::string> labels;
     std::vector<int> widths;
     for (size_t i = 0; i < tabs.size(); ++i) {
@@ -3952,48 +5240,13 @@ void App::moveToTrash(const std::vector<fs::path>& items) {
     fs::path files = trashFiles;
     fs::path info = trashInfo;
     std::string title = i18n::tr(i18n::Key::MoveToTrashTitle);
-    TaskManager* tm = &taskManager;
-    tm->start(TaskKind::MoveToTrash, title,
-              [tm, items, files, info](int id) {
-        std::error_code ec;
-        fs::create_directories(files, ec);
-        ec.clear();
-        fs::create_directories(info, ec);
-        tm->setTotal(id, items.size());
-        std::size_t done = 0, failed = 0;
-        for (const fs::path& src : items) {
-            std::error_code e;
-            if (!fs::exists(src, e)) {
-                failed++;
-                tm->update(id, done, 0, failed);
-                continue;
-            }
-            fs::path original = src;
-            std::error_code ae;
-            fs::path abs = fs::absolute(src, ae);
-            if (!ae)
-                original = abs;
-
-            std::string name = uniqueTrashNameIn(files, info,
-                                                 plat::pathToUtf8(src.filename()));
-            fs::path dst = plat::joinPath(files, name);
-            if (!movePath(src, dst, e)) {
-                failed++;
-                tm->update(id, done, 0, failed);
-                continue;
-            }
-            fs::path infoPath = plat::joinPath(info, name + ".trashinfo");
-            if (!writeTrashInfo(infoPath, original)) {
-                std::error_code e2;
-                movePath(dst, src, e2);
-                fs::remove(infoPath, e2);
-                failed++;
-            } else {
-                done++;
-            }
-            tm->update(id, done, 0, failed);
-        }
-    });
+    TaskJob job;
+    job.kind = TaskKind::MoveToTrash;
+    job.title = title;
+    job.items = items;
+    job.filesDir = files;
+    job.infoDir = info;
+    taskManager.startJob(TaskKind::MoveToTrash, title, job);
     setStatus(i18n::tf(i18n::Key::TaskStarted, title.c_str()));
 }
 
@@ -4002,25 +5255,12 @@ void App::trashDeleteSelection(const std::vector<fs::path>& items) {
         return;
     fs::path info = trashInfo;
     std::string title = i18n::tr(i18n::Key::PermanentDelete);
-    TaskManager* tm = &taskManager;
-    tm->start(TaskKind::PermanentDelete, title, [tm, items, info](int id) {
-        tm->setTotal(id, items.size());
-        std::size_t done = 0, failed = 0;
-        for (const fs::path& p : items) {
-            std::error_code ec;
-            fs::remove_all(p, ec);
-            if (ec) {
-                failed++;
-            } else {
-                std::error_code e2;
-                fs::remove(plat::joinPath(info,
-                                          plat::pathToUtf8(p.filename()) + ".trashinfo"),
-                           e2);
-                done++;
-            }
-            tm->update(id, done, 0, failed);
-        }
-    });
+    TaskJob job;
+    job.kind = TaskKind::PermanentDelete;
+    job.title = title;
+    job.items = items;
+    job.infoDir = info;
+    taskManager.startJob(TaskKind::PermanentDelete, title, job);
     setStatus(i18n::tf(i18n::Key::TaskStarted, title.c_str()));
 }
 
@@ -4036,51 +5276,13 @@ void App::restoreSelection() {
     fs::path infoDir = trashInfo;
     fs::path home = plat::homeDir();
     std::string title = i18n::tr(i18n::Key::Restore);
-    TaskManager* tm = &taskManager;
-    tm->start(TaskKind::Restore, title, [tm, items, infoDir, home](int id) {
-        tm->setTotal(id, items.size());
-        std::size_t done = 0, failed = 0;
-        for (const fs::path& src : items) {
-            std::string name = plat::pathToUtf8(src.filename());
-            fs::path info = plat::joinPath(infoDir, name + ".trashinfo");
-            fs::path original;
-            if (!readTrashInfo(info, original)) {
-                failed++;
-                tm->update(id, done, 0, failed);
-                continue;
-            }
-
-            std::error_code ec;
-            fs::path parent = original.parent_path();
-            if (parent.empty())
-                parent = original.root_path();
-            if (parent.empty())
-                parent = home;
-            fs::create_directories(parent, ec);
-            if (ec) {
-                failed++;
-                tm->update(id, done, 0, failed);
-                continue;
-            }
-
-            fs::path dst = original;
-            if (fs::exists(dst, ec))
-                dst = plat::joinPath(
-                    parent,
-                    uniqueNameInDir(parent, plat::pathToUtf8(original.filename())));
-
-            ec.clear();
-            if (!movePath(src, dst, ec)) {
-                failed++;
-                tm->update(id, done, 0, failed);
-                continue;
-            }
-            std::error_code e2;
-            fs::remove(info, e2);
-            done++;
-            tm->update(id, done, 0, failed);
-        }
-    });
+    TaskJob job;
+    job.kind = TaskKind::Restore;
+    job.title = title;
+    job.items = items;
+    job.infoDir = infoDir;
+    job.homeDir = home;
+    taskManager.startJob(TaskKind::Restore, title, job);
     setStatus(i18n::tf(i18n::Key::TaskStarted, title.c_str()));
 }
 
@@ -4094,28 +5296,12 @@ void App::emptyTrash() {
     fs::path files = trashFiles;
     fs::path info = trashInfo;
     std::string title = i18n::tr(i18n::Key::EmptyTrash);
-    TaskManager* tm = &taskManager;
-    tm->start(TaskKind::EmptyTrash, title, [tm, files, info](int id) {
-        std::size_t done = 0, failed = 0;
-        auto clearDir = [&](const fs::path& dir) {
-            std::error_code ec;
-            fs::directory_iterator it(dir,
-                                     fs::directory_options::skip_permission_denied,
-                                     ec), end;
-            while (!ec && it != end) {
-                std::error_code e;
-                fs::remove_all(it->path(), e);
-                if (e)
-                    failed++;
-                else
-                    done++;
-                it.increment(ec);
-                tm->update(id, done, 0, failed);
-            }
-        };
-        clearDir(files);
-        clearDir(info);
-    });
+    TaskJob job;
+    job.kind = TaskKind::EmptyTrash;
+    job.title = title;
+    job.filesDir = files;
+    job.infoDir = info;
+    taskManager.startJob(TaskKind::EmptyTrash, title, job);
     setStatus(i18n::tf(i18n::Key::TaskStarted, title.c_str()));
 }
 
@@ -4226,51 +5412,15 @@ void App::paste() {
     }
 
     std::string title = i18n::tr(i18n::Key::Paste);
-    TaskManager* tm = &taskManager;
-    tm->start(TaskKind::Paste, title,
-              [tm, plan, cut, skipped, failed](int id) {
-        tm->setTotal(id, plan.size());
-        std::size_t done = 0, skip = skipped, fail = failed;
-        for (const PastePlan& item : plan) {
-            std::error_code ec;
-            if (item.replace) {
-                fs::remove_all(item.dst, ec);
-                if (ec) {
-                    fail++;
-                    tm->update(id, done, skip, fail);
-                    continue;
-                }
-            }
-
-            ec.clear();
-            if (cut) {
-                fs::rename(item.src, item.dst, ec);
-                if (ec) {
-                    ec.clear();
-                    fs::copy(item.src, item.dst,
-                             fs::copy_options::recursive |
-                                 fs::copy_options::copy_symlinks,
-                             ec);
-                    if (!ec) {
-                        std::error_code e2;
-                        fs::remove_all(item.src, e2);
-                        if (e2)
-                            ec = e2;
-                    }
-                }
-            } else {
-                fs::copy(item.src, item.dst,
-                         fs::copy_options::recursive |
-                             fs::copy_options::copy_symlinks,
-                         ec);
-            }
-            if (ec)
-                fail++;
-            else
-                done++;
-            tm->update(id, done, skip, fail);
-        }
-    });
+    TaskJob job;
+    job.kind = TaskKind::Paste;
+    job.title = title;
+    job.cut = cut;
+    job.skipped = skipped;
+    job.failed = failed;
+    for (const PastePlan& item : plan)
+        job.plan.push_back({item.src, item.dst, item.replace});
+    taskManager.startJob(TaskKind::Paste, title, job);
 
     if (cut)
         clipboard.clear();
@@ -5141,6 +6291,12 @@ void App::handleMouse() {
         lastRightTime = now;
     if (!left && !right)
         return;
+
+    if (minimizeAppRect.contains(y, x)) {
+        if (left)
+            shelveSession();
+        return;
+    }
 
     if ((left || right) && closeAppRect.contains(y, x)) {
         shouldQuit = true;
@@ -6235,6 +7391,8 @@ App::Cmd App::popupMenu(const std::vector<MenuItem>& items, int px, int py) {
 int main(int argc, char** argv) {
     plat::initConsole();
     std::vector<std::string> args = plat::commandLineArgs(argc, argv);
+    if (args.size() >= 4 && args[1] == "--task-runner")
+        return runTaskJob(plat::pathFromUtf8(args[2]), plat::pathFromUtf8(args[3]));
     fs::path configPath = configFilePath();
     AppSettings settings;
     readConfig(configPath, settings);

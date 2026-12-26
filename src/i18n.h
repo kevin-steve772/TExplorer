@@ -228,6 +228,19 @@ enum class Key {
     ProcessStartFailed,
     NanoStartFailed,
     NanoEdited,
+
+    TaskStartFailed,
+    TaskRunnerLost,
+    SessionChooserTitle,
+    SessionChooserPrompt,
+    ResumeSession,
+    NewSession,
+    SessionTabCount,
+    SessionTaskCount,
+    SessionChooserHint,
+    SessionRestored,
+    SessionRestoreFailed,
+    SessionShelveFailed,
 };
 
 void setLanguage(Lang lang);

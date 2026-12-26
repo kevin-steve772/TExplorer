@@ -29,6 +29,7 @@ extern "C" int PDC_wcwidth(const std::int32_t ucs);
 
 #else
 
+#include <cerrno>
 #include <fcntl.h>
 #include <ncurses.h>
 #include <strings.h>
@@ -57,6 +58,43 @@ std::string wideToUtf8(const wchar_t* w) {
         return "";
     std::string out((size_t)(n - 1), '\0');
     WideCharToMultiByte(CP_UTF8, 0, w, -1, &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty())
+        return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0)
+        return std::wstring();
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &out[0], n);
+    return out;
+}
+
+std::wstring quoteWinArg(const std::wstring& a) {
+    if (a.empty())
+        return L"\"\"";
+    if (a.find_first_of(L" \t\n\v\"") == std::wstring::npos)
+        return a;
+    std::wstring out = L"\"";
+    size_t bs = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i] == L'\\') {
+            ++bs;
+            continue;
+        }
+        if (a[i] == L'"') {
+            out.append(bs * 2 + 1, L'\\');
+            out.push_back(L'"');
+        } else {
+            out.append(bs, L'\\');
+            out.push_back(a[i]);
+        }
+        bs = 0;
+    }
+    out.append(bs * 2, L'\\');
+    out.push_back(L'"');
     return out;
 }
 
@@ -145,7 +183,7 @@ fs::path joinPath(const fs::path& dir, const std::string& utf8Name) {
     return dir / pathFromUtf8(utf8Name);
 }
 
-fs::path executableDir() {
+fs::path executablePath() {
 #ifdef _WIN32
     std::wstring buf(MAX_PATH, L'\0');
     for (;;) {
@@ -154,7 +192,7 @@ fs::path executableDir() {
             return fs::current_path();
         if (n < buf.size()) {
             buf.resize(n);
-            return fs::path(buf).parent_path();
+            return fs::path(buf);
         }
         buf.resize(buf.size() * 2);
     }
@@ -166,7 +204,7 @@ fs::path executableDir() {
         if (_NSGetExecutablePath(buf.data(), &size) == 0) {
             std::error_code ec;
             fs::path p = fs::weakly_canonical(fs::path(buf.data()), ec);
-            return (ec ? fs::path(buf.data()) : p).parent_path();
+            return ec ? fs::path(buf.data()) : p;
         }
     }
     return fs::current_path();
@@ -176,9 +214,96 @@ fs::path executableDir() {
     if (!ec && !p.empty()) {
         std::error_code cec;
         fs::path c = fs::weakly_canonical(p, cec);
-        return (cec ? p : c).parent_path();
+        return cec ? p : c;
     }
     return fs::current_path();
+#endif
+}
+
+fs::path executableDir() {
+    return executablePath().parent_path();
+}
+
+fs::path stateDir() {
+#ifdef _WIN32
+    fs::path local = knownFolder(FOLDERID_LocalAppData);
+    if (local.empty())
+        local = envPath(L"LOCALAPPDATA");
+    if (local.empty())
+        local = homeDir() / L"AppData" / L"Local";
+    return local / L"TExplorer";
+#else
+    return homeDir() / ".texplorer";
+#endif
+}
+
+bool spawnDetached(const std::vector<std::string>& args) {
+    if (args.empty())
+        return false;
+#ifdef _WIN32
+    std::wstring exe = utf8ToWide(args[0]);
+    std::wstring cmd;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i)
+            cmd.push_back(L' ');
+        cmd += quoteWinArg(utf8ToWide(args[i]));
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                             OPEN_EXISTING, 0, nullptr);
+    if (nul != INVALID_HANDLE_VALUE) {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdInput = nul;
+        si.hStdOutput = nul;
+        si.hStdError = nul;
+    }
+    PROCESS_INFORMATION pi{};
+    DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    BOOL ok = CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr,
+                             nul != INVALID_HANDLE_VALUE, flags, nullptr,
+                             nullptr, &si, &pi);
+    if (nul != INVALID_HANDLE_VALUE)
+        CloseHandle(nul);
+    if (!ok)
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+#else
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const std::string& a : args)
+        argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    pid_t pid = fork();
+    if (pid < 0)
+        return false;
+    if (pid == 0) {
+        (void)setsid();
+        pid_t pid2 = fork();
+        if (pid2 < 0)
+            _exit(127);
+        if (pid2 > 0)
+            _exit(0);
+        int fd = open("/dev/null", O_RDWR);
+        if (fd >= 0) {
+            dup2(fd, STDIN_FILENO);
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+            if (fd > STDERR_FILENO)
+                close(fd);
+        }
+        execv(argv[0], argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR)
+            return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 #endif
 }
 

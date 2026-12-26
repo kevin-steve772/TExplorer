@@ -6,7 +6,7 @@
 
 TExplorer 是一个 C++17 终端文件管理器，界面和操作方式参考 Windows 资源管理器。
 支持目录浏览、标签页、每标签独立的多面板分屏（上下 / 左右 / 3 个及以上）、面包屑导航、文件操作、后台任务、回收站、
-鼠标操作、排序、隐藏文件、多语言界面、窄终端自适应布局，以及 Linux / macOS / Windows 平台。
+搁置会话与启动恢复、鼠标操作、排序、隐藏文件、多语言界面、窄终端自适应布局，以及 Linux / macOS / Windows 平台。
 
 - Linux：ncursesw
 - macOS：系统 curses
@@ -64,7 +64,7 @@ where.exe ninja
     └── i18n.cpp
 ```
 
-- `src/main.cpp`：UI、事件循环、布局、绘制、鼠标、标签页、分屏、文件操作、对话框。
+- `src/main.cpp`：UI、事件循环、布局、绘制、鼠标、标签页、分屏、文件操作、对话框、后台任务执行器与会话持久化。
 - `src/platform.h`：平台抽象接口。
 - `src/platform.cpp`：Linux / macOS / Windows 平台实现。
 - `src/i18n.h` / `src/i18n.cpp`：多语言枚举、文本表、语言检测与格式化。
@@ -92,7 +92,8 @@ where.exe ninja
   其余面板 id 均大于 0；切换标签通过 `saveActiveTabWorkspace()` / `loadTabWorkspace()`，
   切面板通过 `activatePane()`，增删分屏通过 `openSplitFromTab()` / `closePane()`，
   树操作通过 `splitPaneLeaf()` / `attachPaneTreeAt()` / `removePaneLeaf()`。
-- 后台任务：`taskManager`、`spinnerFrame`、`notifiedTasks` 保存任务队列、旋转帧和已通知结果。
+- 后台任务：`taskManager`、`spinnerFrame`、`notifiedTasks` 保存任务队列、旋转帧和已通知结果；
+  `TaskJob` / `TaskJobPlan` 是可序列化的任务描述，独立任务进程通过 `runTaskJob()` 执行。
 - 目录读取：`dirLoader`、`dirGeneration`、`dirLoading` 保存活动面板的异步读取器、
   结果代次和加载状态。
 - 标签页：`saveActivePane()` 把活动面板状态写回 `panes[activePane]`；活动标签页的根面板视图
@@ -119,7 +120,9 @@ where.exe ninja
   非根面板关闭按钮和非活动面板焦点切换。标签按下先记录拖动候选，释放时未移动才切换标签；
   移动后释放到某个面板上则按 `dropDirFor()` 调用 `openSplitFromTab()` 并关闭原标签；
   不要按下标签立即切换，否则拖拽会被误判。悬停在非根面板关闭按钮的签名使用 `95000 + paneId`，
-  并需在 `hoverSignature()` 中同步。点击非活动面板时首次点击只切换焦点，不选择项目。
+  并需在 `hoverSignature()` 中同步。`drawTabs()` 绘制右上角 `-`（`minimizeAppRect`，悬停签名 `2`）
+  和 `×`（`closeAppRect`，悬停签名 `1`）；点击 `-` 调用 `shelveSession()`，点击 `×` 设置
+  `shouldQuit`。点击非活动面板时首次点击只切换焦点，不选择项目。
 - 键盘：`processKey()` 处理功能键，`processChar()` 处理普通字符和快捷键；搜索框聚焦时
   `/` 与 `Ctrl+F` 进入编辑，输入经 `applySearchFilter()` 过滤列表，`searchCursor` /
   `pathCursor` 记录 UTF-8 字节位置，`←` / `→` / `Home` / `End` 移动光标，`Backspace` /
@@ -127,6 +130,8 @@ where.exe ninja
 - 操作：`navigate()`、`openCurrent()`、`copySel()`、`paste()`、`deleteSelection()`、
   `moveToTrash()`、`restoreSelection()` 等。
 - 对话框：`showDialog()`、`inputDialog()`、`popupMenu()`，各自是独立窗口和事件循环。
+- 搁置会话：`shelveSession()`、`saveSession()`、`restoreSession()`、`chooseSession()` 负责保存、
+  恢复和选择会话；启动时先通过 `initBaseState()` 准备状态目录 / 回收站 / 侧边栏，再按需恢复会话。
 - 设置：`showSettings()` 提供语言 / 主题下拉框、高对比度开关以及帮助 / 关于入口；`applyTheme()`
   应用配色，`saveSettings()` 写回 `config.json`。
 - 多语言：切换语言后调用 `rebuildQuickItems()` 重建侧边栏；文本统一通过
@@ -134,20 +139,52 @@ where.exe ninja
 
 ### 后台任务
 
-`TaskManager`、`TaskInfo`、`TaskKind`、`TaskState` 定义在 `src/main.cpp`：
+`TaskManager`、`TaskInfo`、`TaskKind`、`TaskState`、`TaskJob`、`TaskJobPlan`、`TaskRecord`、
+`runTaskJob()` 和 `BinWriter` / `BinReader` 定义在 `src/main.cpp`：
 
-- 批量复制 / 剪切 / 粘贴、移入回收站、永久删除、还原和清空回收站在工作线程执行；
+- 批量复制 / 剪切 / 粘贴、移入回收站、永久删除、还原和清空回收站在独立任务进程中执行；
   新建文件夹、重命名和属性查看保持同步。
-- 工作线程只捕获路径、标题和计数，通过 `TaskManager::setTotal()` / `update()` 回报进度；
-  不要在工作线程调用 `i18n` 或访问 `App` / curses 状态。
-- 粘贴冲突在 UI 线程预先确认，工作线程只执行已计算的计划。
-- `pollTasks()` 在 100ms 输入超时和每次输入后调用，推进旋转帧、刷新完成状态并在任务完成时刷新目录；
+- UI 线程构造 `TaskJob`（只含路径、标题、计数和粘贴计划），调用 `taskManager.startJob()`；
+  它把 `.job` 和 `.status` 文件写入 `tasksDirPath()`，再通过 `plat::spawnDetached()` 启动
+  `executablePath() --task-runner <jobfile> <statusfile>`。不要把批量操作放回 UI 线程。
+- 任务进程入口在 `main()` 中拦截 `--task-runner`，直接调用 `runTaskJob()`，不初始化 curses；
+  每次进度变化原子写入状态文件（临时文件 + rename）。任务进程不要访问 `App` / curses 状态，
+  也不要调用 i18n UI 文案；失败时的错误文本来自系统异常。
+- 粘贴冲突在 UI 线程预先确认；任务进程只执行已计算好的 `plan`，不要重新询问或改动目标路径。
+- `pollTasks()` 在 100ms 输入超时和每次输入后调用，通过 `TaskManager::snapshot()` /
+  `runningCount()` 读取状态文件，推进旋转帧、刷新完成状态并在任务完成时刷新目录；
   `pollDirectory()` 同时轮询目录读取结果。
 - 主循环使用 `timeout(100)`，保证任务和目录读取运行期间仍能响应输入和动画。
 - `showTaskCenter()` 是独立窗口事件循环，使用 `wtimeout(win, 100)` 实时刷新任务快照；
   支持滚动、鼠标滚轮、关闭按钮和键盘导航。
 - `taskButtonRect` 由 `computeLayout()` 计算，`drawStatus()` 绘制；悬停签名使用 `90000`。
-- `TaskManager` 析构时会 join 所有工作线程，因此退出程序会等待后台任务结束。
+- `TaskManager` 析构时默认等待所有运行中任务完成并清理状态文件；搁置会话时必须先调用
+  `setKeepRunningOnExit(true)`，析构立即返回并保留任务进程和状态文件，供下次恢复后继续读取。
+- 修改任务字段或状态文件格式时，同时更新 `TaskJob` / `TaskInfo` 的二进制写入、读取和版本校验。
+
+### 搁置会话
+
+- `shelveSession()` 在 `sessionsDirPath()` 生成新的 `.session` 文件并调用 `saveSession()`：
+  保存所有标签页的根视图、`saved` workspace（`PaneNode` 树、各面板 `ViewState` 和
+  `allEntries` / `entries` 缓存）、当前标签、剪贴板、隐藏文件 / 侧边栏设置、搜索过滤以及
+  `TaskManager::exportRecords()` 的任务记录。写入使用临时文件 + 原子 rename。
+- `saveSession()` 会先 `saveActiveTabWorkspace()`；若写入失败必须通过 `loadTabWorkspace()` 把
+  活动 workspace 重新载入，确保界面仍可继续使用。会话格式 magic 为 `TEXTSES1`，当前版本为 2；
+  修改字段时同步更新 `saveSession()`、`restoreSession()` 和 `readSessionMeta()`。
+- `restoreSession()` 先完整解析并校验到局部结构（标签 / 面板数量、分屏树叶子、活动面板、
+  任务字段等），确认有效后再替换 `tabs` / 全局状态 / 任务记录；恢复时先设置全局设置，
+  再 `loadTabWorkspace()` 载入活动标签，最后设置 `searchQuery` 等输入状态。只有恢复成功才删除
+  对应会话文件；损坏文件保留。已结束的旧任务加入 `notifiedTasks`，恢复时仍处于 Running 的任务
+  若在关闭期间完成，首次轮询会正常通知完成。
+- `chooseSession()` 在启动时显示独立窗口：`↑` / `↓` / `Home` / `End` 选择会话，`Enter` 恢复，
+  `Tab` / `Backtab` / `←` / `→` 切换按钮，`Esc` / `n` / “新建会话”启动新会话；鼠标单击选择、
+  双击或点击“恢复会话”恢复。无搁置会话或终端过小（`COLS < 40 || LINES < 8`）时直接新会话。
+- `App::run()` 启动顺序：`initBaseState()` → `listShelvedSessions()` → `chooseSession()` →
+  `restoreSession()`；恢复失败时回退到 `initState(startPath)` 并用 `infoDialog()` 提示。
+  不要在没有 `initBaseState()` 的情况下恢复会话，因为 `loadTabWorkspace()` 的刷新依赖回收站
+  路径和侧边栏状态。
+- 会话和任务状态保存在 `plat::stateDir()`：Linux / macOS 为 `~/.texplorer`，Windows 为
+  `%LOCALAPPDATA%\TExplorer`；其中包含 `sessions/` 和 `tasks/`。不要把会话文件放在可执行文件目录。
 
 ### 目录读取
 
@@ -187,7 +224,9 @@ where.exe ninja
 - `plat::pathToUtf8()` / `plat::pathFromUtf8()` / `plat::joinPath()`
 - `plat::statFile()` / `plat::isExecutable()` / `plat::isHidden()`
 - `plat::homeDir()` / `plat::trashBaseDir()`
-- `plat::executableDir()`
+- `plat::executableDir()` / `plat::executablePath()`
+- `plat::stateDir()`（用户会话与任务状态目录）
+- `plat::spawnDetached(args)`（启动脱离终端的子进程；POSIX 双 fork + `/dev/null`，Windows `CreateProcessW`）
 - `plat::openExternal()`
 - `plat::charWidth()`、`plat::enableMouseMotion()` / `disableMouseMotion()`
 
@@ -253,7 +292,7 @@ where.exe ninja
 - 浅色使用黑字白底，自定义色对背景使用 256 色白（231）。
 - 经典主题复刻初代配色：黑底白字，选中项黑底青色，框架使用 `A_REVERSE`。
 - 高对比度开启时加粗控件，并改用纯黑/纯白配黄、青、蓝强调色，增强选中和悬停对比。
-- 256 色终端使用主题对应的 6 组颜色（其中第 6 组用于拖拽分屏的目标区域遮罩）；非 256 色终端回退到基础 ANSI 色 /
+- 256 色终端使用主题对应的 7 组颜色（其中第 6 组用于拖拽分屏的目标区域遮罩，第 7 组用于关闭程序按钮悬停时的红底白字）；非 256 色终端回退到基础 ANSI 色 /
   `A_REVERSE` / `A_BOLD`。
 - 禁用控件不应显示悬停高亮。
 
@@ -366,6 +405,10 @@ cmake --build build
    - 后台粘贴、移入回收站、永久删除、还原和清空回收站
    - 任务中心按钮的旋转指示、悬停、点击、实时进度和结果状态
    - 后台任务运行期间键盘 / 鼠标仍可响应，任务完成后列表自动刷新
+   - 搁置会话：点击右上角 `-` 保存后返回终端；后台任务进程继续运行并最终把状态更新为完成；
+     再次启动先显示会话选择窗口，恢复后标签页 / 分屏布局 / 各面板缓存 / 剪贴板 / 搜索过滤 /
+     任务中心记录保留，恢复成功后对应会话文件消失；选择新建会话后旧搁置会话仍保留；
+     损坏的会话文件会提示并回退为新会话；普通退出仍等待运行中的任务并清理任务状态文件
    - 慢速目录读取期间界面仍可操作，列表显示加载提示，完成后显示最新结果
    - 快速连续切换目录时只应用最新结果，旧结果不会覆盖当前目录
    - Linux 下 `nano` 打开/退出后的 TUI 恢复
@@ -377,7 +420,9 @@ cmake --build build
 set -g mouse on
 ```
 
-测试鼠标时注意：ncurses 的 `MEVENT` 坐标是 0 基，而 X10 协议输入是 1 基。
+测试鼠标时注意：ncurses 的 `MEVENT` 坐标是 0 基，而终端鼠标协议坐标是 1 基。
+先根据 `infocmp "$TERM" | grep kmous` 判断终端使用 X10（`\E[M`）还是 SGR（`\E[<`）；
+xterm 系环境常为 SGR：`\e[<0;x;yM` 按下、`\e[<0;x;ym` 松开，拖拽 motion 使用 Cb `32`。
 合成点击 / 拖拽时建议在 press、release（以及拖拽 motion）之间留短暂间隔，避免多个事件被合并；
 不要依赖真实鼠标；必要时可用合成事件，但最终应尽量在真实终端中复核。
 
@@ -398,7 +443,8 @@ set -g mouse on
 
 - 删除 `/bin/TExplorer` 和 `~/.texplorer/TExplorer`。
 - 仅当符号链接指向本程序时删除；`--force` 可强制删除。
-- 目录为空时自动删除；`--purge` 递归删除整个 `~/.texplorer/`。
+- 目录为空时自动删除；非 purge 模式保留会话、任务、配置等残留数据；
+  `--purge` 递归删除整个 `~/.texplorer/`（含配置、搁置会话和任务状态文件）。
 - `--name` 可匹配自定义链接名。
 
 ### Windows
@@ -414,7 +460,8 @@ set -g mouse on
 `uninstall.ps1`：
 
 - 删除程序和用户 `PATH` 中的安装目录。
-- 默认保留回收站数据和 `config.json`；`-PurgeData` 删除两者。
+- 默认保留回收站、搁置会话、任务状态和 `config.json`；`-PurgeData` 删除
+  `%LOCALAPPDATA%\TExplorer` 中的回收站 / 会话 / 任务数据以及安装目录中的 `config.json`。
 - 支持 `-InstallDir`。
 
 修改安装目录、链接名、Release 资源命名或卸载行为时，必须同时更新对应平台的
@@ -425,7 +472,8 @@ set -g mouse on
 - 使用 C++17，保持现有代码风格。
 - 不引入新依赖，除非确有必要并说明原因。
 - 优先使用 `plat::` 抽象，不要把平台逻辑散落在 `main.cpp`。
-- 新增耗时文件操作时使用 `TaskManager` 后台执行，不要把批量操作放回 UI 线程。
+- 新增耗时文件操作时构造 `TaskJob` 并用 `TaskManager::startJob()` 后台执行，不要在 UI 线程直接执行，
+  也不要绕过任务进程直接 `std::thread` 执行文件操作。
 - 所有显示文本按 UTF-8 处理，使用已有的宽度计算工具。
 - 新增或修改用户可见文本时，必须同步更新 `src/i18n.cpp` 的四种语言。
 - 不要用设备相关的绝对路径写文档或示例；使用 `./build`、`~/.texplorer`、
