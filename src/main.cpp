@@ -317,6 +317,59 @@ static void wput(WINDOW* win, int y, int x, int w, const std::string& text, chty
     wattroff(win, attr);
 }
 
+#if defined(PDC_WIDE) || (defined(NCURSES_WIDECHAR) && NCURSES_WIDECHAR)
+#define TEXPLORER_WIDE_CELLS 1
+#else
+#define TEXPLORER_WIDE_CELLS 0
+#endif
+
+static void drawTintMask(int y, int x, int h, int w, chtype attr) {
+    if (h <= 0 || w <= 0)
+        return;
+    int x2 = x + w;
+#if TEXPLORER_WIDE_CELLS
+    short pair = (short)PAIR_NUMBER(attr);
+    attr_t extra = (attr_t)(attr & (A_BOLD | A_UNDERLINE | A_DIM));
+    for (int yy = y; yy < y + h; ++yy) {
+        for (int xx = x; xx < x2;) {
+            cchar_t cc;
+            if (mvwin_wch(stdscr, yy, xx, &cc) != OK) {
+                ++xx;
+                continue;
+            }
+            wchar_t wc[16] = {};
+            attr_t oldAttrs = 0;
+            short oldPair = 0;
+            if (getcchar(&cc, wc, &oldAttrs, &oldPair, nullptr) != OK ||
+                wc[0] == L'\0') {
+                ++xx;
+                continue;
+            }
+            int cw = plat::charWidth(wc[0]);
+            if (cw < 1)
+                cw = 1;
+            attr_t keep = oldAttrs & (A_BOLD | A_UNDERLINE | A_ALTCHARSET);
+            if (xx + cw > x2) {
+                cchar_t sp;
+                wchar_t spw[2] = {L' ', L'\0'};
+                if (setcchar(&sp, spw, keep | extra, pair, nullptr) == OK)
+                    mvwadd_wch(stdscr, yy, xx, &sp);
+                ++xx;
+                continue;
+            }
+            cchar_t out;
+            if (setcchar(&out, wc, keep | extra, pair, nullptr) == OK)
+                mvwadd_wch(stdscr, yy, xx, &out);
+            xx += cw;
+        }
+    }
+#else
+    for (int yy = y; yy < y + h; ++yy)
+        for (int xx = x; xx < x2; ++xx)
+            wput(stdscr, yy, xx, 1, " ", attr);
+#endif
+}
+
 static void enableMouseMotion() {
     plat::enableMouseMotion();
 }
@@ -1289,7 +1342,7 @@ private:
         bool enabled = true;
     };
 
-    struct TabState {
+    struct ViewState {
         fs::path current;
         std::vector<fs::path> history;
         int histPos = 0;
@@ -1324,7 +1377,7 @@ private:
 
     struct PaneState {
         bool alive = true;
-        TabState tab;
+        ViewState view;
         std::vector<Entry> allEntries;
         std::vector<Entry> entries;
         bool loading = false;
@@ -1339,6 +1392,17 @@ private:
         std::unique_ptr<PaneNode> first;
         std::unique_ptr<PaneNode> second;
         bool isLeaf() const { return pane >= 0; }
+    };
+
+    struct Workspace {
+        std::unique_ptr<PaneNode> root;
+        std::vector<PaneState> panes;
+        int activePane = 0;
+        int paneCount = 1;
+    };
+
+    struct TabState : ViewState {
+        std::unique_ptr<Workspace> saved;
     };
 
     struct MenuItem {
@@ -1378,10 +1442,7 @@ private:
     std::string statusMessage;
     TaskManager taskManager;
     DirectoryLoader dirLoader;
-    DirectoryLoader rootLazyLoader;
     std::uint64_t dirGeneration = 0;
-    std::uint64_t rootLazyGeneration = 0;
-    bool rootLazyLoading = false;
     bool dirLoading = false;
     PathCompleter pathCompleter;
     std::uint64_t pathCompletionGeneration = 0;
@@ -1407,6 +1468,7 @@ private:
     chtype attrHover = A_BOLD;
     chtype attrSelHover = A_REVERSE | A_BOLD;
     chtype attrTask = A_BOLD;
+    chtype attrDrop = A_REVERSE;
     int mouseX = -1, mouseY = -1;
     bool mouseValid = false;
 
@@ -1466,21 +1528,24 @@ private:
 
     void initState(const fs::path& start);
     void rebuildQuickItems();
-    TabState snapshotTab() const;
-    void loadTab(int idx);
+    ViewState snapshotView() const;
+    void loadViewState(const ViewState& v);
     void switchTab(int idx);
     void newTab();
     void closeTab(int idx);
-    void loadTabState(const TabState& t);
     void clearPaneInput();
     void saveActivePane();
     void loadPaneIntoActive(int id);
     void activatePane(int id);
+    void saveActiveTabWorkspace();
+    void loadTabWorkspace(int idx);
     void openSplitFromTab(int tabId, int targetPane, DropDir dir);
     void closePane(int id);
-    const TabState& paneTab(int id) const;
     int paneAt(int x, int y) const;
     DropDir dropDirFor(const Rect& r, int x, int y) const;
+    void remapPaneTree(PaneNode* n, int base);
+    bool attachPaneTreeAt(PaneNode* n, int targetPane,
+                          std::unique_ptr<PaneNode>& sub, DropDir dir);
     bool splitPaneLeaf(PaneNode* n, int target, int newId, DropDir dir);
     bool removePaneLeaf(std::unique_ptr<PaneNode>& n, int id, int& candidate);
     int firstLeafId(const PaneNode* n) const;
@@ -1503,7 +1568,7 @@ private:
                       bool recordHitRects);
     void drawPaneScrollbar(const PaneList& st, int rowsTop, int rowsBottom,
                            int visibleRows, int scrollX, bool interactive);
-    void drawInactiveAddress(int x, int y, int w, const TabState& st);
+    void drawInactiveAddress(int x, int y, int w, const ViewState& st);
     void drawSplitClose();
     void drawDropPreview();
     void drawDragHint();
@@ -1512,7 +1577,6 @@ private:
 
     void refresh(bool fallbackToCwd = false);
     bool pollDirectory();
-    void requestRootCacheLoad();
     void sortEntries();
     void applySearchFilter(bool selectFirst = false);
     void clearSearch();
@@ -1618,9 +1682,11 @@ void App::applyTheme() {
         attrHover = A_BOLD;
         attrSelHover = A_REVERSE | A_BOLD;
         attrTask = A_BOLD;
+        attrDrop = A_REVERSE;
         if (highContrast) {
             attrSel |= A_BOLD;
             attrChrome |= A_BOLD;
+            attrDrop |= A_BOLD;
         }
         return;
     }
@@ -1634,16 +1700,19 @@ void App::applyTheme() {
         else
             assume_default_colors(COLOR_WHITE, COLOR_BLACK);
         init_pair(1, COLOR_BLACK, COLOR_CYAN);
+        init_pair(6, COLOR_WHITE, COLOR_BLUE);
         attrSel = COLOR_PAIR(1);
         attrChrome = A_REVERSE;
         attrHover = A_BOLD;
         attrSelHover = A_REVERSE | A_BOLD;
         attrTask = A_BOLD;
+        attrDrop = COLOR_PAIR(6);
         if (highContrast) {
             attrSel |= A_BOLD;
             attrChrome |= A_BOLD;
             attrHover = COLOR_PAIR(1) | A_BOLD;
             attrTask = COLOR_PAIR(1) | A_BOLD;
+            attrDrop |= A_BOLD;
         }
         return;
     }
@@ -1658,12 +1727,14 @@ void App::applyTheme() {
                 init_pair(3, 16, 226);
                 init_pair(4, 231, 21);
                 init_pair(5, 231, 21);
+                init_pair(6, 231, 21);
             } else {
                 init_pair(1, COLOR_WHITE, COLOR_BLACK);
                 init_pair(2, COLOR_BLACK, COLOR_WHITE);
                 init_pair(3, COLOR_BLACK, COLOR_YELLOW);
                 init_pair(4, COLOR_WHITE, COLOR_BLUE);
                 init_pair(5, COLOR_WHITE, COLOR_BLUE);
+                init_pair(6, COLOR_WHITE, COLOR_BLUE);
             }
         } else if (rich) {
             init_pair(1, 16, 231);
@@ -1671,6 +1742,7 @@ void App::applyTheme() {
             init_pair(3, 24, 231);
             init_pair(4, 16, 231);
             init_pair(5, 24, 231);
+            init_pair(6, 16, 153);
             reverseSelection = true;
         } else {
             init_pair(1, COLOR_BLACK, COLOR_WHITE);
@@ -1678,6 +1750,7 @@ void App::applyTheme() {
             init_pair(3, COLOR_BLUE, COLOR_WHITE);
             init_pair(4, COLOR_BLACK, COLOR_WHITE);
             init_pair(5, COLOR_BLUE, COLOR_WHITE);
+            init_pair(6, COLOR_BLACK, COLOR_CYAN);
             reverseSelection = true;
         }
     } else {
@@ -1694,12 +1767,14 @@ void App::applyTheme() {
                 init_pair(3, 16, 51);
                 init_pair(4, 16, 231);
                 init_pair(5, 16, 51);
+                init_pair(6, 231, 21);
             } else {
                 init_pair(1, COLOR_BLACK, COLOR_YELLOW);
                 init_pair(2, COLOR_WHITE, COLOR_BLACK);
                 init_pair(3, COLOR_BLACK, COLOR_CYAN);
                 init_pair(4, COLOR_BLACK, COLOR_WHITE);
                 init_pair(5, COLOR_BLACK, COLOR_CYAN);
+                init_pair(6, COLOR_WHITE, COLOR_BLUE);
             }
         } else if (rich) {
             init_pair(1, 255, 239);
@@ -1707,12 +1782,14 @@ void App::applyTheme() {
             init_pair(3, 255, 237);
             init_pair(4, 255, 240);
             init_pair(5, 117, 236);
+            init_pair(6, 255, 24);
         } else {
             init_pair(1, COLOR_WHITE, COLOR_BLACK);
             init_pair(2, COLOR_WHITE, COLOR_BLACK);
             init_pair(3, COLOR_WHITE, COLOR_BLACK);
             init_pair(4, COLOR_WHITE, COLOR_BLUE);
             init_pair(5, COLOR_CYAN, COLOR_BLACK);
+            init_pair(6, COLOR_WHITE, COLOR_BLUE);
             reverseSelection = true;
         }
     }
@@ -1722,6 +1799,7 @@ void App::applyTheme() {
     attrHover = COLOR_PAIR(3);
     attrSelHover = COLOR_PAIR(4);
     attrTask = COLOR_PAIR(5) | A_BOLD;
+    attrDrop = COLOR_PAIR(6);
 
     if (reverseSelection) {
         attrSel |= A_REVERSE | A_BOLD;
@@ -1734,6 +1812,7 @@ void App::applyTheme() {
         attrHover |= A_BOLD;
         attrSelHover |= A_BOLD;
         attrTask |= A_BOLD;
+        attrDrop |= A_BOLD;
     }
 }
 
@@ -1757,9 +1836,10 @@ void App::run() {
     timeout(100);
 
     initState(startPath);
-    tabs.push_back(snapshotTab());
+    TabState firstTab;
+    static_cast<ViewState&>(firstTab) = snapshotView();
+    tabs.push_back(std::move(firstTab));
     activeTab = 0;
-    panes[0].tab = tabs[0];
     draw();
 
     bool running = true;
@@ -1825,7 +1905,7 @@ void App::initState(const fs::path& start) {
 
     panes.clear();
     panes.emplace_back();
-    panes[0].tab = snapshotTab();
+    panes[0].view = snapshotView();
     paneRoot = std::make_unique<PaneNode>();
     paneRoot->pane = 0;
     activePane = 0;
@@ -2068,7 +2148,7 @@ void App::draw() {
             Rect r = panes[id].rect;
             if (r.w <= 0 || r.h <= 0)
                 continue;
-            const TabState& ts = paneTab(id);
+            const ViewState& ts = panes[id].view;
             int aw = std::max(0, r.w - (id != 0 ? 3 : 0));
             drawInactiveAddress(r.x, r.y, aw, ts);
             PaneList st;
@@ -2102,30 +2182,30 @@ void App::draw() {
     wrefresh(stdscr);
 }
 
-App::TabState App::snapshotTab() const {
-    TabState t;
-    t.current = current;
-    t.history = history;
-    t.histPos = histPos;
-    t.selected = selected;
-    t.cursor = cursor;
-    t.scroll = scroll;
-    t.anchor = anchor;
-    t.sortKey = sortKey;
-    t.sortAsc = sortAsc;
-    return t;
+App::ViewState App::snapshotView() const {
+    ViewState v;
+    v.current = current;
+    v.history = history;
+    v.histPos = histPos;
+    v.selected = selected;
+    v.cursor = cursor;
+    v.scroll = scroll;
+    v.anchor = anchor;
+    v.sortKey = sortKey;
+    v.sortAsc = sortAsc;
+    return v;
 }
 
-void App::loadTabState(const TabState& t) {
-    current = t.current;
-    history = t.history;
-    histPos = t.histPos;
-    selected = t.selected;
-    cursor = t.cursor;
-    scroll = t.scroll;
-    anchor = t.anchor;
-    sortKey = t.sortKey;
-    sortAsc = t.sortAsc;
+void App::loadViewState(const ViewState& v) {
+    current = v.current;
+    history = v.history;
+    histPos = v.histPos;
+    selected = v.selected;
+    cursor = v.cursor;
+    scroll = v.scroll;
+    anchor = v.anchor;
+    sortKey = v.sortKey;
+    sortAsc = v.sortAsc;
 }
 
 void App::clearPaneInput() {
@@ -2141,33 +2221,24 @@ void App::clearPaneInput() {
     statusMessage.clear();
 }
 
-const App::TabState& App::paneTab(int id) const {
-    if (id == 0 && activeTab >= 0 && activeTab < (int)tabs.size())
-        return tabs[activeTab];
-    return panes[id].tab;
-}
-
 void App::saveActivePane() {
     if (activePane < 0 || activePane >= (int)panes.size() ||
         !panes[activePane].alive)
         return;
     PaneState& p = panes[activePane];
-    p.tab = snapshotTab();
+    p.view = snapshotView();
     p.allEntries = allEntries;
     p.entries = entries;
     p.loading = dirLoading;
     if (activePane == 0 && activeTab >= 0 && activeTab < (int)tabs.size())
-        tabs[activeTab] = p.tab;
+        static_cast<ViewState&>(tabs[activeTab]) = p.view;
 }
 
 void App::loadPaneIntoActive(int id) {
     if (id < 0 || id >= (int)panes.size() || !panes[id].alive)
         return;
     PaneState& p = panes[id];
-    if (id == 0 && activeTab >= 0 && activeTab < (int)tabs.size())
-        loadTabState(tabs[activeTab]);
-    else
-        loadTabState(p.tab);
+    loadViewState(p.view);
     allEntries = p.allEntries;
     entries = p.entries;
     dirLoading = false;
@@ -2181,14 +2252,54 @@ void App::activatePane(int id) {
         return;
     int oldPane = activePane;
     saveActivePane();
-    if (oldPane == 0) {
-        if (panes[0].loading)
-            requestRootCacheLoad();
-    } else if (panes[oldPane].loading) {
+    if (oldPane >= 0 && oldPane < (int)panes.size())
         panes[oldPane].loading = false;
-    }
     activePane = id;
     loadPaneIntoActive(id);
+}
+
+void App::saveActiveTabWorkspace() {
+    if (activeTab < 0 || activeTab >= (int)tabs.size())
+        return;
+    saveActivePane();
+    if (activePane >= 0 && activePane < (int)panes.size())
+        panes[activePane].loading = false;
+    auto ws = std::make_unique<Workspace>();
+    ws->root = std::move(paneRoot);
+    ws->panes = std::move(panes);
+    ws->activePane = activePane;
+    ws->paneCount = paneCount;
+    if (!ws->panes.empty())
+        static_cast<ViewState&>(tabs[activeTab]) = ws->panes[0].view;
+    tabs[activeTab].saved = std::move(ws);
+}
+
+void App::loadTabWorkspace(int idx) {
+    if (idx < 0 || idx >= (int)tabs.size())
+        return;
+    activeTab = idx;
+    TabState& t = tabs[idx];
+    if (t.saved && t.saved->root) {
+        paneRoot = std::move(t.saved->root);
+        panes = std::move(t.saved->panes);
+        activePane = t.saved->activePane;
+        paneCount = std::max(1, t.saved->paneCount);
+        t.saved.reset();
+        if (activePane < 0 || activePane >= (int)panes.size() ||
+            !panes[activePane].alive) {
+            int leaf = firstLeafId(paneRoot.get());
+            activePane = leaf >= 0 ? leaf : 0;
+        }
+    } else {
+        paneRoot = std::make_unique<PaneNode>();
+        paneRoot->pane = 0;
+        panes.clear();
+        panes.emplace_back();
+        panes[0].view = static_cast<const ViewState&>(t);
+        activePane = 0;
+        paneCount = 1;
+    }
+    loadPaneIntoActive(activePane);
 }
 
 int App::firstLeafId(const PaneNode* n) const {
@@ -2200,6 +2311,43 @@ int App::firstLeafId(const PaneNode* n) const {
     if (id >= 0)
         return id;
     return firstLeafId(n->second.get());
+}
+
+void App::remapPaneTree(PaneNode* n, int base) {
+    if (!n)
+        return;
+    if (n->isLeaf()) {
+        n->pane += base;
+        return;
+    }
+    remapPaneTree(n->first.get(), base);
+    remapPaneTree(n->second.get(), base);
+}
+
+bool App::attachPaneTreeAt(PaneNode* n, int targetPane,
+                           std::unique_ptr<PaneNode>& sub, DropDir dir) {
+    if (!n || !sub)
+        return false;
+    if (n->isLeaf()) {
+        if (n->pane != targetPane)
+            return false;
+        auto oldLeaf = std::make_unique<PaneNode>();
+        oldLeaf->pane = n->pane;
+        n->pane = -1;
+        n->splitX = (dir == DropDir::Left || dir == DropDir::Right);
+        n->ratio = 50;
+        if (dir == DropDir::Left || dir == DropDir::Top) {
+            n->first = std::move(sub);
+            n->second = std::move(oldLeaf);
+        } else {
+            n->first = std::move(oldLeaf);
+            n->second = std::move(sub);
+        }
+        return true;
+    }
+    if (attachPaneTreeAt(n->first.get(), targetPane, sub, dir))
+        return true;
+    return attachPaneTreeAt(n->second.get(), targetPane, sub, dir);
 }
 
 bool App::splitPaneLeaf(PaneNode* n, int target, int newId, DropDir dir) {
@@ -2279,176 +2427,175 @@ void App::openSplitFromTab(int tabId, int targetPane, DropDir dir) {
         return;
 
     saveActivePane();
-    int rootTabBefore = activeTab;
-    bool rootWasActive = (activePane == 0);
-    TabState source = tabs[tabId];
 
-    int newId = (int)panes.size();
-    panes.emplace_back();
-    panes[newId].alive = true;
-    panes[newId].tab = source;
-    panes[newId].loading = true;
-    if (!splitPaneLeaf(paneRoot.get(), targetPane, newId, dir)) {
-        panes.pop_back();
+    if (tabId == activeTab) {
+        int oldActive = activePane;
+        ViewState copy = panes[oldActive].view;
+        int newId = (int)panes.size();
+        panes.emplace_back();
+        panes[newId].alive = true;
+        panes[newId].view = std::move(copy);
+        panes[newId].loading = true;
+        if (!splitPaneLeaf(paneRoot.get(), targetPane, newId, dir)) {
+            panes.pop_back();
+            return;
+        }
+        paneCount++;
+        panes[oldActive].loading = false;
+        activePane = newId;
+        loadPaneIntoActive(newId);
+        setStatus(i18n::tr(i18n::Key::SplitOpenedStatus));
         return;
     }
-    paneCount++;
 
+    TabState& srcTab = tabs[tabId];
+    if (!srcTab.saved || !srcTab.saved->root) {
+        auto ws = std::make_unique<Workspace>();
+        ws->root = std::make_unique<PaneNode>();
+        ws->root->pane = 0;
+        ws->panes.emplace_back();
+        ws->panes[0].view = static_cast<const ViewState&>(srcTab);
+        ws->panes[0].loading = true;
+        ws->activePane = 0;
+        ws->paneCount = 1;
+        srcTab.saved = std::move(ws);
+    }
+    auto ws = std::move(srcTab.saved);
+    int base = (int)panes.size();
+    int srcCount = ws->paneCount;
+    remapPaneTree(ws->root.get(), base);
+    int focusId = base + ws->activePane;
+    bool focusOk = ws->activePane >= 0 &&
+                   ws->activePane < (int)ws->panes.size() &&
+                   ws->panes[ws->activePane].alive;
+    if (!focusOk) {
+        int leaf = firstLeafId(ws->root.get());
+        focusId = leaf >= 0 ? leaf : base;
+    }
+    std::unique_ptr<PaneNode> sub = std::move(ws->root);
+    if (!attachPaneTreeAt(paneRoot.get(), targetPane, sub, dir)) {
+        remapPaneTree(sub.get(), -base);
+        ws->root = std::move(sub);
+        srcTab.saved = std::move(ws);
+        return;
+    }
+    panes.reserve(panes.size() + ws->panes.size());
+    for (PaneState& ps : ws->panes) {
+        ps.rect = Rect{};
+        ps.closeRect = Rect{};
+        panes.push_back(std::move(ps));
+    }
+    paneCount += srcCount;
+
+    int oldActivePane = activePane;
+    int oldActiveTab = activeTab;
     tabs.erase(tabs.begin() + tabId);
-    if (tabs.empty()) {
-        activeTab = -1;
-    } else if (tabId < rootTabBefore) {
-        activeTab = rootTabBefore - 1;
-    } else if (tabId == rootTabBefore) {
-        activeTab = std::min(tabId, (int)tabs.size() - 1);
-    } else {
-        activeTab = rootTabBefore;
-    }
-    bool rootTabRemoved = (tabId == rootTabBefore);
-
-    if (rootWasActive) {
-        if (rootTabRemoved && activeTab >= 0 && activeTab < (int)tabs.size()) {
-            loadTabState(tabs[activeTab]);
-            allEntries.clear();
-            entries.clear();
-            dirLoading = false;
-            clearPaneInput();
-        }
-        panes[0].tab = snapshotTab();
-        panes[0].allEntries = allEntries;
-        panes[0].entries = entries;
-        panes[0].loading = dirLoading;
-        if (activeTab >= 0 && activeTab < (int)tabs.size())
-            tabs[activeTab] = snapshotTab();
-        if (rootTabRemoved) {
-            if (activeTab >= 0 && activeTab < (int)tabs.size()) {
-                panes[0].allEntries.clear();
-                panes[0].entries.clear();
-                requestRootCacheLoad();
-            } else {
-                panes[0].loading = false;
-            }
-        } else if (panes[0].loading) {
-            requestRootCacheLoad();
-        }
-    } else if (rootTabRemoved) {
-        if (activeTab >= 0 && activeTab < (int)tabs.size()) {
-            panes[0].tab = tabs[activeTab];
-            panes[0].allEntries.clear();
-            panes[0].entries.clear();
-            requestRootCacheLoad();
-        } else {
-            panes[0].tab = snapshotTab();
-            panes[0].allEntries = allEntries;
-            panes[0].entries = entries;
-            panes[0].loading = false;
-        }
-    }
-
-    activePane = newId;
-    loadTabState(source);
-    allEntries.clear();
-    entries.clear();
-    clearPaneInput();
-    dirLoading = false;
-    refresh();
+    if (tabId < oldActiveTab)
+        activeTab = oldActiveTab - 1;
+    if (oldActivePane >= 0 && oldActivePane < (int)panes.size())
+        panes[oldActivePane].loading = false;
+    if (activeTab >= 0 && activeTab < (int)tabs.size() && !panes.empty())
+        static_cast<ViewState&>(tabs[activeTab]) = panes[0].view;
+    activePane = focusId;
+    loadPaneIntoActive(focusId);
     setStatus(i18n::tr(i18n::Key::SplitOpenedStatus));
 }
 
 void App::closePane(int id) {
-    if (!paneRoot || id <= 0 || id >= (int)panes.size() || !panes[id].alive)
+    if (!paneRoot || id <= 0 || id >= (int)panes.size() ||
+        !panes[id].alive)
         return;
+
+    saveActivePane();
     bool wasActive = (activePane == id);
     int candidate = -1;
-    removePaneLeaf(paneRoot, id, candidate);
+    if (!removePaneLeaf(paneRoot, id, candidate))
+        return;
+
+    PaneState restored;
+    restored.alive = true;
+    restored.view = panes[id].view;
+    restored.allEntries = std::move(panes[id].allEntries);
+    restored.entries = std::move(panes[id].entries);
+    restored.loading = false;
+
     panes[id].alive = false;
     panes[id].allEntries.clear();
     panes[id].entries.clear();
     panes[id].rect = Rect{};
     panes[id].closeRect = Rect{};
     paneCount = std::max(1, paneCount - 1);
+
     if (wasActive) {
         if (candidate < 0 || candidate >= (int)panes.size() ||
             !panes[candidate].alive)
             candidate = firstLeafId(paneRoot.get());
         if (candidate < 0)
             candidate = 0;
+        panes[candidate].loading = false;
         activePane = candidate;
         loadPaneIntoActive(candidate);
+    }
+
+    TabState nt;
+    static_cast<ViewState&>(nt) = restored.view;
+    auto ws = std::make_unique<Workspace>();
+    ws->root = std::make_unique<PaneNode>();
+    ws->root->pane = 0;
+    ws->panes.push_back(std::move(restored));
+    ws->activePane = 0;
+    ws->paneCount = 1;
+    nt.saved = std::move(ws);
+    if (activeTab >= 0 && activeTab < (int)tabs.size()) {
+        if (!panes.empty())
+            static_cast<ViewState&>(tabs[activeTab]) = panes[0].view;
+        tabs.insert(tabs.begin() + activeTab + 1, std::move(nt));
     }
     setStatus(i18n::tr(i18n::Key::SplitClosedStatus));
 }
 
-void App::loadTab(int idx) {
-    if (idx < 0 || idx >= (int)tabs.size())
-        return;
-    activeTab = idx;
-    activePane = 0;
-    loadTabState(tabs[idx]);
-    allEntries.clear();
-    entries.clear();
-    clearPaneInput();
-    dirLoading = false;
-    panes[0].tab = tabs[idx];
-    panes[0].allEntries.clear();
-    panes[0].entries.clear();
-    panes[0].loading = true;
-    refresh();
-}
-
 void App::switchTab(int idx) {
-    if (idx < 0 || idx >= (int)tabs.size())
+    if (idx < 0 || idx >= (int)tabs.size() || idx == activeTab)
         return;
-    if (activePane != 0) {
-        activatePane(0);
-        if (idx == activeTab)
-            return;
-    }
-    if (idx == activeTab)
-        return;
-    saveActivePane();
-    loadTab(idx);
+    saveActiveTabWorkspace();
+    loadTabWorkspace(idx);
 }
 
 void App::newTab() {
-    if (activePane != 0)
-        activatePane(0);
-    saveActivePane();
+    saveActiveTabWorkspace();
+    ViewState v;
+    v.current = current;
+    v.history.push_back(current);
+    v.sortKey = sortKey;
+    v.sortAsc = sortAsc;
     TabState t;
-    t.current = current;
-    t.history.push_back(current);
-    t.sortKey = sortKey;
-    t.sortAsc = sortAsc;
-    tabs.push_back(t);
-    loadTab((int)tabs.size() - 1);
+    static_cast<ViewState&>(t) = std::move(v);
+    tabs.push_back(std::move(t));
+    loadTabWorkspace((int)tabs.size() - 1);
     setStatus(i18n::tr(i18n::Key::NewTabStatus));
 }
 
 void App::closeTab(int idx) {
-    if (activePane != 0)
-        activatePane(0);
     if (idx < 0 || idx >= (int)tabs.size())
         return;
-    saveActivePane();
     bool wasActive = (idx == activeTab);
+    if (wasActive)
+        saveActiveTabWorkspace();
     tabs.erase(tabs.begin() + idx);
     if (tabs.empty()) {
         shouldQuit = true;
+        activeTab = -1;
         return;
     }
     if (idx < activeTab)
         --activeTab;
-    else if (idx == activeTab)
+    else if (wasActive)
         activeTab = std::min(idx, (int)tabs.size() - 1);
     if (wasActive) {
-        loadTab(activeTab);
-    } else {
-        panes[0].tab = snapshotTab();
-        panes[0].allEntries = allEntries;
-        panes[0].entries = entries;
-        panes[0].loading = dirLoading;
-        if (activeTab >= 0 && activeTab < (int)tabs.size())
-            tabs[activeTab] = snapshotTab();
+        loadTabWorkspace(activeTab);
+    } else if (activeTab >= 0 && activeTab < (int)tabs.size() &&
+               !panes.empty()) {
+        static_cast<ViewState&>(tabs[activeTab]) = panes[0].view;
     }
     setStatus(i18n::tr(i18n::Key::CloseTabStatus));
 }
@@ -2467,7 +2614,17 @@ void App::drawTabs() {
     std::vector<std::string> labels;
     std::vector<int> widths;
     for (size_t i = 0; i < tabs.size(); ++i) {
-        fs::path p = (activePane == 0 && (int)i == activeTab) ? current : tabs[i].current;
+        fs::path p;
+        if ((int)i == activeTab) {
+            if (activePane == 0)
+                p = current;
+            else if (!panes.empty() && panes[0].alive)
+                p = panes[0].view.current;
+            else
+                p = tabs[i].current;
+        } else {
+            p = tabs[i].current;
+        }
         std::string name = displayName(p);
         name = utf8Clip(sanitize(name), 20);
         std::string lab = " " + name + " ";
@@ -2939,7 +3096,7 @@ void App::drawScrollbar() {
                       listX + std::max(0, listW - 1), true);
 }
 
-void App::drawInactiveAddress(int x, int y, int w, const TabState& st) {
+void App::drawInactiveAddress(int x, int y, int w, const ViewState& st) {
     if (w <= 0)
         return;
     wput(stdscr, y, x, w, "", attrChrome);
@@ -2968,32 +3125,26 @@ void App::drawDropPreview() {
     if (r.w <= 0 || r.h <= 0)
         return;
     DropDir dir = dropDirFor(r, mouseX, mouseY);
-    chtype attr = attrSel | A_BOLD;
-    if (dir == DropDir::Left || dir == DropDir::Right) {
-        int sx = r.x + r.w / 2;
-        if (sx >= r.x + r.w)
-            sx = r.x + r.w - 1;
-        for (int y = r.y; y < r.y + r.h; ++y)
-            wput(stdscr, y, sx, 1, "┃", attr);
-        int ay = r.y + r.h / 2;
-        if (ay >= r.y + r.h)
-            ay = r.y + r.h - 1;
-        int ax = dir == DropDir::Left ? sx - 1 : sx + 1;
-        if (ax >= r.x && ax < r.x + r.w)
-            wput(stdscr, ay, ax, 1, dir == DropDir::Left ? "◀" : "▶", attr);
+    auto half = [](int total) {
+        if (total <= 1)
+            return std::max(0, total);
+        return std::clamp((int)std::lround(total * 0.5), 1, total - 1);
+    };
+    int midX = r.x + half(r.w);
+    int midY = r.y + half(r.h);
+    int mx = r.x, my = r.y, mw = r.w, mh = r.h;
+    if (dir == DropDir::Left) {
+        mw = midX - r.x;
+    } else if (dir == DropDir::Right) {
+        mx = midX;
+        mw = r.x + r.w - midX;
+    } else if (dir == DropDir::Top) {
+        mh = midY - r.y;
     } else {
-        int sy = r.y + r.h / 2;
-        if (sy >= r.y + r.h)
-            sy = r.y + r.h - 1;
-        for (int x = r.x; x < r.x + r.w; ++x)
-            wput(stdscr, sy, x, 1, "━", attr);
-        int ax = r.x + r.w / 2;
-        if (ax >= r.x + r.w)
-            ax = r.x + r.w - 1;
-        int ay = dir == DropDir::Top ? sy - 1 : sy + 1;
-        if (ay >= r.y && ay < r.y + r.h)
-            wput(stdscr, ay, ax, 1, dir == DropDir::Top ? "▲" : "▼", attr);
+        my = midY;
+        mh = r.y + r.h - midY;
     }
+    drawTintMask(my, mx, mh, mw, attrDrop);
 }
 
 void App::drawDragHint() {
@@ -3415,70 +3566,7 @@ void App::refresh(bool fallbackToCwd) {
     }
 }
 
-void App::requestRootCacheLoad() {
-    if (tabs.empty() || activeTab < 0 || activeTab >= (int)tabs.size()) {
-        panes[0].loading = false;
-        return;
-    }
-    rootLazyGeneration++;
-    rootLazyLoading = true;
-    panes[0].loading = true;
-    if (!rootLazyLoader.request(tabs[activeTab].current, showHidden,
-                                rootLazyGeneration, false)) {
-        rootLazyLoading = false;
-        panes[0].loading = false;
-    }
-}
-
 bool App::pollDirectory() {
-    DirLoadResult lazy;
-    if (rootLazyLoader.poll(lazy)) {
-        if (lazy.generation == rootLazyGeneration) {
-            rootLazyLoading = false;
-            if (activePane != 0 && !tabs.empty() && activeTab >= 0 &&
-                activeTab < (int)tabs.size()) {
-                if (tabs[activeTab].current == lazy.path) {
-                    panes[0].allEntries = std::move(lazy.entries);
-                    for (Entry& e : panes[0].allEntries)
-                        e.type = typeFor(e.path, e.isDir, e.isLink);
-                    SortKey sk = tabs[activeTab].sortKey;
-                    bool asc = tabs[activeTab].sortAsc;
-                    std::sort(panes[0].allEntries.begin(),
-                              panes[0].allEntries.end(),
-                              [sk, asc](const Entry& a, const Entry& b) {
-                        if (a.isDir != b.isDir)
-                            return a.isDir;
-                        int cmp = 0;
-                        switch (sk) {
-                        case SortKey::Name:
-                            cmp = plat::caseCmp(a.name.c_str(), b.name.c_str());
-                            break;
-                        case SortKey::Date:
-                            cmp = (a.mtime < b.mtime) ? -1 : (a.mtime > b.mtime ? 1 : 0);
-                            break;
-                        case SortKey::Type:
-                            cmp = plat::caseCmp(a.type.c_str(), b.type.c_str());
-                            break;
-                        case SortKey::Size:
-                            cmp = (a.size < b.size) ? -1 : (a.size > b.size ? 1 : 0);
-                            break;
-                        }
-                        if (!asc)
-                            cmp = -cmp;
-                        if (cmp == 0)
-                            cmp = plat::caseCmp(a.name.c_str(), b.name.c_str());
-                        return cmp < 0;
-                    });
-                    panes[0].entries = panes[0].allEntries;
-                    panes[0].loading = false;
-                    return true;
-                }
-                requestRootCacheLoad();
-                return true;
-            }
-        }
-        return false;
-    }
     DirLoadResult result;
     if (!dirLoader.poll(result))
         return false;

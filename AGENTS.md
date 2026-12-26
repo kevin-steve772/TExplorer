@@ -5,7 +5,7 @@
 ## 项目概述
 
 TExplorer 是一个 C++17 终端文件管理器，界面和操作方式参考 Windows 资源管理器。
-支持目录浏览、标签页、将标签页拖到下方打开分屏、面包屑导航、文件操作、后台任务、回收站、
+支持目录浏览、标签页、每标签独立的多面板分屏（上下 / 左右 / 3 个及以上）、面包屑导航、文件操作、后台任务、回收站、
 鼠标操作、排序、隐藏文件、多语言界面、窄终端自适应布局，以及 Linux / macOS / Windows 平台。
 
 - Linux：ncursesw
@@ -79,31 +79,47 @@ where.exe ninja
 
 `App` 定义在 `src/main.cpp`，核心成员和方法：
 
-- 状态：`current`、`allEntries`、`entries`、`selected`、`cursor`、`scroll`、`tabs`、`clipboard`、
-  `searchQuery`、`searchEditing`、`pathInput`、`pathEditing`。
-- 分屏：`splitActive`、`splitShown`、`focusPane`、`splitTab`、`topAllEntries/topEntries/topLoading`、
-  `splitAllEntries/splitEntries/splitLoading`；活动面板复用 `current` / `entries` 等主状态，
-  非活动面板使用缓存。粗粒度的切换通过 `activatePane()`、`openSplitFromTab()`、`closeSplit()`。
+- 状态：`current`、`allEntries`、`entries`、`selected`、`cursor`、`scroll`、`tabs`、`panes`、
+  `paneRoot`、`activePane`、`paneCount`、`splitShown`、`clipboard`、`searchQuery`、`searchEditing`、
+  `pathInput`、`pathEditing`。
+- 视图与标签：`ViewState` 保存单个面板的路径、历史、选择、光标、滚动和排序；`PaneState` 保存
+  一个面板的 `view`、目录缓存、加载状态和布局矩形；`Workspace` 保存一个标签页的 `PaneNode`
+  二叉树、`panes`、`activePane` 和 `paneCount`；`TabState` 继承 `ViewState`（根面板视图镜像），
+  并通过 `saved` 保存非活动标签页的整套 `Workspace`。
+- 分屏：`PaneNode` 组成二叉树布局（`splitX` 区分左右 / 上下，`ratio` 为分割比例，叶子保存面板 id）；
+  每个标签页有独立分屏布局。活动标签页的 workspace 使用全局 `paneRoot` / `panes` /
+  `activePane` / `paneCount` 与主状态，非活动标签页保存在 `tabs[i].saved`。根面板固定为 id 0，
+  其余面板 id 均大于 0；切换标签通过 `saveActiveTabWorkspace()` / `loadTabWorkspace()`，
+  切面板通过 `activatePane()`，增删分屏通过 `openSplitFromTab()` / `closePane()`，
+  树操作通过 `splitPaneLeaf()` / `attachPaneTreeAt()` / `removePaneLeaf()`。
 - 后台任务：`taskManager`、`spinnerFrame`、`notifiedTasks` 保存任务队列、旋转帧和已通知结果。
-- 目录读取：`dirLoader`、`dirGeneration`、`dirLoading` 保存异步读取器、结果代次和加载状态。
-- 标签页：`TabState` 保存每个标签的路径、历史、选择、光标、滚动位置和排序状态；`saveActiveTab()`
-  只在 `focusPane == 0` 时写回标签页。下方分屏聚焦时切换标签页、新建或关闭标签会先调用
-  `activatePane(0)`。
-- 分屏：上下两个面板；将标签拖到内容区会复制该标签状态到下方分屏，原标签仍保留在标签栏。
-  分屏时隐藏导航窗格，下方分屏有静态路径栏或活动地址栏以及右侧关闭按钮 `×`；下方聚焦时
-  `Ctrl+W` 调用 `closeSplit()`，否则关闭当前标签页。`drawTabs()` 显示标签路径时需在
-  `focusPane != 0` 时读取 `tabs[i].current`，不要误用下方面板的 `current`。
-- 布局：`computeLayout()` 计算工具栏、动态地址栏、上下表头、列表、侧边栏、状态栏和任务中心按钮的矩形；
-  下方分屏聚焦时地址栏位于 `bottomAddrY` 并为右侧 `×` 预留 3 列（`addrW`）。
-- 绘制：`draw()` 调用 `drawTabs()`、`drawAddress()`、`drawSidebar()`、`drawList()`、
-  `drawScrollbar()`、`drawStatus()`；分屏时通过 `drawPaneList()` / `drawPaneScrollbar()` 绘制两个面板，
-  `drawInactiveAddress()` 绘制静态非活动路径，`drawSplitClose()` 绘制关闭按钮，`drawDragHint()` 在拖动
-  标签进入内容区时显示提示。`drawAddress()` 调用 `drawSearchBox()` 绘制地址栏右侧搜索框；
+- 目录读取：`dirLoader`、`dirGeneration`、`dirLoading` 保存活动面板的异步读取器、
+  结果代次和加载状态。
+- 标签页：`saveActivePane()` 把活动面板状态写回 `panes[activePane]`；活动标签页的根面板视图
+  同时镜像到 `tabs[activeTab]` 与 `panes[0].view`。切换标签页会保存整套 workspace、加载目标
+  标签页的 workspace，并始终保留每个标签页自己的分屏布局；新建/关闭标签不再要求先激活根面板。
+- 分屏：支持上下、左右和任意数量面板；将标签拖到当前标签页某个面板的上 / 下 / 左 / 右边缘会
+  通过 `dropDirFor()` 计算方向并调用 `openSplitFromTab()`：来源是其他标签页时，把来源标签页的
+  整套 workspace 重映射面板 id 后作为子树并入目标面板，并从标签栏移除来源标签页；来源是当前
+  标签页时，复制当前活动面板的视图为新面板并切分目标面板（标签页保留）。拖到面板中心默认向下。
+  分屏时隐藏导航窗格；非根面板有静态路径栏或活动地址栏以及右侧关闭按钮 `×`。
+  非根面板聚焦时 `Ctrl+W` 调用 `closePane(activePane)`：将该面板移出分屏并恢复为紧跟源标签页的
+  独立标签页（不是销毁）；根面板聚焦时关闭当前标签页及其全部面板。标签页在正常运行期间至少
+  保留一个；关闭最后一个标签页时退出程序。
+- 布局：`computeLayout()` 调用 `layoutPaneTree()` 计算工具栏、各面板矩形、活动面板地址栏 / 表头 /
+  列表、侧边栏、状态栏和任务中心按钮的矩形；面板区域为 `y=1..H-2`，活动非根面板为右侧 `×` 预留
+  3 列（`addrW`），非根面板的 `closeRect` 位于其顶部地址栏行右侧。
+- 绘制：`draw()` 调用 `drawTabs()`；单面板调用 `drawAddress()`、`drawSidebar()`、`drawList()`、
+  `drawScrollbar()`，多面板遍历所有面板（非活动面板用 `drawInactiveAddress()`、`drawPaneList()`、
+  `drawPaneScrollbar()`），再调用 `drawSplitClose()`、`drawDropPreview()`、`drawStatus()`
+  和 `drawDragHint()`。`drawDropPreview()` 在目标分屏半区绘制着色透明遮罩，`drawDragHint()` 在拖动
+  标签进入面板区域时显示提示。`drawAddress()` 调用 `drawSearchBox()` 绘制活动地址栏右侧搜索框；
   `drawStatus()` 负责左下角任务中心按钮和旋转指示；路径编辑时地址栏改为显示 `pathInput`。
 - 鼠标：`handleMouse()` 处理点击、双击、右键、滚轮、悬停、滚动条拖动、任务中心按钮、标签拖拽、
-  分屏关闭按钮和非活动面板焦点切换。标签按下先记录拖动候选，释放时未移动才切换标签，移动到内容区
-  则调用 `openSplitFromTab()`；不要按下标签立即切换，否则拖拽会被误判。悬停在分屏关闭按钮的签名
-  使用 `95000`，并需在 `hoverSignature()` 中同步。
+  非根面板关闭按钮和非活动面板焦点切换。标签按下先记录拖动候选，释放时未移动才切换标签；
+  移动后释放到某个面板上则按 `dropDirFor()` 调用 `openSplitFromTab()` 并关闭原标签；
+  不要按下标签立即切换，否则拖拽会被误判。悬停在非根面板关闭按钮的签名使用 `95000 + paneId`，
+  并需在 `hoverSignature()` 中同步。点击非活动面板时首次点击只切换焦点，不选择项目。
 - 键盘：`processKey()` 处理功能键，`processChar()` 处理普通字符和快捷键；搜索框聚焦时
   `/` 与 `Ctrl+F` 进入编辑，输入经 `applySearchFilter()` 过滤列表，`searchCursor` /
   `pathCursor` 记录 UTF-8 字节位置，`←` / `→` / `Home` / `End` 移动光标，`Backspace` /
@@ -139,6 +155,8 @@ where.exe ninja
 
 - `DirectoryLoader` 为每次请求启动 `std::async(std::launch::async)`，通过
   `dirGeneration` 丢弃过期结果；不要复用 `TaskManager` 执行目录读取。
+  活动面板使用 `dirLoader`；切换标签页或焦点时已加载的 `panes[id]` 缓存保留，
+  切回时先显示缓存再 `refresh()` 刷新。
 - 工作线程只捕获路径、`showHidden` 和 fallback 标志，返回 `DirLoadResult`；
   不要在工作线程调用 `i18n`、`typeFor()` 或访问 `App` / curses 状态。
 - `typeFor()` 和 `sortEntries()` 在 UI 线程应用结果时执行；`pollDirectory()`
@@ -147,8 +165,9 @@ where.exe ninja
   `applySearchFilter()` 负责由 `allEntries` 生成 `entries` 并保持光标 / 选择有效。
   `refresh()` 只发起请求；主循环在 100ms 超时和每次输入后同时调用
   `pollTasks()` 与 `pollDirectory()`。`dirLoading` 为真时列表显示
-  `LoadingDirectory`。分屏时非活动面板的结果保存在 `top*` / `split*` 缓存中，
-  目录读取只更新当前活动面板；`pollDirectory()` 的失败回退写回标签页前必须检查 `focusPane == 0`。
+  `LoadingDirectory`。分屏时非活动面板的最终结果保存在各自的 `panes[id]` 缓存中，
+  活动目录读取只更新当前活动面板；`pollDirectory()` 的失败回退写回标签页前必须检查
+  `activePane == 0`。
 - 快速连续切换目录时，旧代次结果会被忽略；导航失败时恢复到上一个有效目录。
 - 权限错误通过 `DirLoadResult::permissionDenied` / `deniedPath` 传回 UI；
   `permissionDeniedDialog()` 弹出提示并建议以 sudo 重新启动 TExplorer。
@@ -219,11 +238,12 @@ where.exe ninja
   `←` / `→` / `Home` / `End` 移动 `pathCursor`，`Backspace` / `Delete` 删除光标前 / 后字符；
   `Tab` 由 `requestPathCompletion()` 异步补全，单一匹配补全完整路径，多匹配补全公共前缀并显示候选。
 - 搜索框和路径编辑框通过 `drawInput()` 绘制反显方块光标（`attr ^ A_REVERSE`），内容超宽时水平裁剪并保证光标可见。
-- 滚动条是单列滑块：非活动 `⏐`，悬停/拖动 `┃`；拖动区域为最后两列。分屏时滚轮只滚动活动面板。
+- 滚动条是单列滑块：非活动 `⏐`，悬停/拖动 `┃`；拖动区域为最后两列（`activeScrollbarX()`）。
+  分屏时滚轮只滚动活动面板。
 - 对话框和右键菜单是独立窗口，通过 `REPORT_MOUSE_POSITION` 处理悬停；
   修改它们的按钮/菜单项布局时，同步更新悬停命中逻辑。
-- `splitCloseRect` 由 `computeLayout()` 计算，仅在 `splitShown` 时有效；点击非活动面板时
-  首次点击只切换焦点，不选择项目。
+- 每个非根面板的 `closeRect` 由 `computeLayout()` 计算，仅在 `splitShown` 时有效；
+  点击非活动面板时首次点击只切换焦点，不选择项目；右键非活动面板同样只切换焦点。
 
 ### 颜色与主题
 
@@ -233,18 +253,23 @@ where.exe ninja
 - 浅色使用黑字白底，自定义色对背景使用 256 色白（231）。
 - 经典主题复刻初代配色：黑底白字，选中项黑底青色，框架使用 `A_REVERSE`。
 - 高对比度开启时加粗控件，并改用纯黑/纯白配黄、青、蓝强调色，增强选中和悬停对比。
-- 256 色终端使用主题对应的 5 组颜色；非 256 色终端回退到基础 ANSI 色 /
+- 256 色终端使用主题对应的 6 组颜色（其中第 6 组用于拖拽分屏的目标区域遮罩）；非 256 色终端回退到基础 ANSI 色 /
   `A_REVERSE` / `A_BOLD`。
 - 禁用控件不应显示悬停高亮。
 
 ### 标签页、分屏与全局设置
 
-- 每个标签页独立保存路径、历史、选择、光标、滚动和排序。
+- 每个标签页独立保存路径、历史、选择、光标、滚动、排序以及整套分屏布局；切换标签页会切换
+  整套布局，非活动标签页的分屏状态保留在 `tabs[i].saved` 中。
 - `showHidden`、`showSidebar` 等视图设置是全局的，所有标签共享。
-- 新增标签状态字段时，检查 `TabState`、`snapshotTab()`、`saveActiveTab()`、`loadTab()`；
-  分屏缓存切换时同步检查 `activatePane()`、`openSplitFromTab()`、`closeSplit()` 和绘制缓存。
-- 分屏复制标签状态但不删除标签；上下分屏共用标签栏与全局视图设置，各自保留浏览状态。
-- 下方分屏关闭按钮和 `Ctrl+W` 关闭下方分屏；关闭后恢复上方标签页和导航窗格。
+- 新增面板视图字段时，检查 `ViewState`、`PaneState`、`Workspace`、`TabState::saved`、
+  `snapshotView()` / `loadViewState()`、`saveActiveTabWorkspace()` / `loadTabWorkspace()`、
+  `saveActivePane()`、`activatePane()`、`openSplitFromTab()`、`closePane()` 和绘制缓存。
+- 拖标签到其他标签页的面板会把来源标签页的整套 workspace（重映射 id 后）并入目标标签页，
+  同时从标签栏移除来源标签页；拖到自身标签页的面板会复制当前活动面板到新分屏并保留标签页。
+- 非根面板关闭按钮和活动非根面板的 `Ctrl+W` 调用 `closePane()`：把该面板移出分屏、插入为
+  紧跟源标签页的新标签页，并保留其缓存/视图；若关闭的是活动面板则聚焦相邻面板。根面板聚焦时
+  `Ctrl+W` 或点击标签页关闭按钮会关闭整个标签页及其全部分屏。
 
 ### 回收站
 
@@ -317,8 +342,12 @@ cmake --build build
 
 3. 手动检查受影响功能：
    - 键盘导航、标签页切换/关闭、地址栏和面包屑
-   - 分屏：拖动标签到内容区打开/替换下方分屏、上下独立导航、点击面板切换焦点、
-     下方地址栏和搜索框可用、点击 `×` 或下方聚焦时 `Ctrl+W` 关闭分屏、关闭后标签页状态正确
+   - 分屏：拖标签到面板上 / 下 / 左 / 右边缘分别创建对应方向分屏、拖到中心默认向下；
+     拖其他标签页入分屏会把来源标签页整套布局并入并关闭来源标签页，拖自身标签页会复制当前
+     面板并保留标签页；切换标签页后各自分屏布局保留；连续分屏得到 3 个及以上面板；
+     各面板独立导航和搜索、点击面板切换焦点；点击非根面板 `×` 或聚焦时 `Ctrl+W` 将面板
+     恢复为紧邻源标签页的新标签页，关闭活动面板后聚焦相邻面板；主面板聚焦时 `Ctrl+W` 关闭
+     整个标签页及其分屏；最后一个分屏关闭后恢复单面板和导航窗格
    - 文件选择、多选、排序、隐藏文件、侧边栏
    - 搜索框：`/` / `Ctrl+F` / 鼠标点击聚焦、实时过滤、无结果提示、`←` / `→` 光标移动与
      按光标插入 / 删除、`Esc` 清除、刷新保留筛选、切换目录清除搜索
